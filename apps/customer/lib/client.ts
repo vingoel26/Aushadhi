@@ -11,9 +11,6 @@ import {
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 export const supabase = url && key ? createClient(url, key) : null;
-export const demo =
-  process.env.NODE_ENV !== "production" &&
-  process.env.NEXT_PUBLIC_USE_MOCKS !== "0";
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(
@@ -51,75 +48,24 @@ export async function rpc<T>(
 }
 
 export type Location = typeof LUCKNOW;
-async function fixtures() {
-  if (!demo) throw new Error("Demo fixtures unavailable in production");
-  return (await import("@sasta/contracts/fixtures")).default;
-}
 export async function search(
   q: string,
   location: Location,
 ): Promise<Medicine[]> {
-  if (!demo) return rpc("search_medicines", { q, ...location, lim: 100 });
-  const data = await fixtures();
-  const term = q.trim().toLowerCase();
-  return data.medicines.filter((m) =>
-    `${m.brand} ${m.generic_name} ${m.category}`.toLowerCase().includes(term),
-  );
+  return rpc("search_medicines", { q, ...location, lim: 100 });
 }
 export async function categories(): Promise<string[]> {
-  if (!demo) {
-    const rows = await rpc<{ category: string }[]>("categories", {});
-    return rows.map((row) => row.category);
-  }
-  return [
-    ...new Set(
-      (await fixtures()).medicines.map((medicine) => medicine.category),
-    ),
-  ].sort();
+  const rows = await rpc<{ category: string }[]>("categories", {});
+  return rows.map((row) => row.category);
 }
 export async function prices(
   medicine_id: string,
   location: Location,
 ): Promise<Price[]> {
-  if (!demo) return rpc("medicine_store_prices", { medicine_id, ...location });
-  const data = await fixtures();
-  const localStores = new Map(
-    (await nearby(location)).map((store) => [store.store_id, store]),
-  );
-  return data.offers.flatMap((o) => {
-    const store = localStores.get(data.stores[o.store].store_id);
-    if (!store || data.medicines[o.medicine].medicine_id !== medicine_id)
-      return [];
-    return [
-      {
-        ...store,
-        medicine_id,
-        price: o.price,
-        mrp: data.medicines[o.medicine].mrp,
-        availability: o.qty <= 5 ? ("low" as const) : ("in_stock" as const),
-        updated_at: "2026-01-01T00:00:00Z",
-        deals: [],
-      },
-    ];
-  });
+  return rpc("medicine_store_prices", { medicine_id, ...location });
 }
 export async function nearby(location: Location): Promise<Store[]> {
-  if (!demo) return rpc("nearby_stores", { ...location });
-  const radians = (degrees: number) => (degrees * Math.PI) / 180;
-  return ((await fixtures()).stores as Store[])
-    .map((store) => {
-      const a =
-        Math.sin(radians(store.lat - location.lat) / 2) ** 2 +
-        Math.cos(radians(location.lat)) *
-          Math.cos(radians(store.lat)) *
-          Math.sin(radians(store.lng - location.lng) / 2) ** 2;
-      return {
-        ...store,
-        distance_km: 6371 * 2 * Math.asin(Math.sqrt(Math.min(1, a))),
-      };
-    })
-    .filter((store) => store.distance_km <= location.radius_km)
-    .sort((left, right) => left.distance_km - right.distance_km);
+  return rpc("nearby_stores", { ...location });
 }
 export function ageLabel(
   timestamp: string,

@@ -17,7 +17,7 @@ test("onboard, purchase, bill and reprint against real Supabase", async ({
   await expect(
     page.getByRole("heading", { name: "Add shop / दुकान जोड़ें" }),
   ).toBeVisible();
-  await page.getByLabel("Store name / दुकान का नाम").fill("Browser pilot demo");
+  await page.getByLabel("Store name / दुकान का नाम").fill("Browser pilot store");
   await page
     .getByLabel("Address / पता", { exact: true })
     .fill("Lucknow test address");

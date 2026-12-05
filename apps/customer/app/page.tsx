@@ -20,7 +20,6 @@ import {
   rpc,
   api,
   supabase,
-  demo,
   ageLabel,
 } from "../lib/client";
 import { features, copy } from "../lib/features";
@@ -161,7 +160,7 @@ export default function Home() {
         const [meds, shops, localDeals, selectedOffers] = await Promise.all([
           search(query.trim() || category, location),
           nearby(location),
-          demo ? Promise.resolve([]) : rpc<Deal[]>("deals_near", location),
+          rpc<Deal[]>("deals_near", location),
           selected
             ? prices(selected.medicine_id, location)
             : Promise.resolve([]),
@@ -197,7 +196,7 @@ export default function Home() {
     t,
   ]);
   useEffect(() => {
-    if (demo || !supabase) return;
+    if (!supabase) return;
     const client = supabase;
     const refresh = () => setAvailabilityRevision((revision) => revision + 1);
     const channel = client
@@ -215,19 +214,10 @@ export default function Home() {
     setAlternatives([]);
     if (!selected) return;
     let current = true;
-    const pending = demo
-      ? search("", location).then((catalog) =>
-          catalog.filter(
-            (m) =>
-              m.salt_key === selected.salt_key &&
-              m.form === selected.form &&
-              m.medicine_id !== selected.medicine_id,
-          ),
-        )
-      : rpc<Alternative[]>("generic_alternatives", {
-          medicine_id: selected.medicine_id,
-          ...location,
-        });
+    const pending = rpc<Alternative[]>("generic_alternatives", {
+      medicine_id: selected.medicine_id,
+      ...location,
+    });
     pending
       .then((items) => {
         if (current) setAlternatives(items);
@@ -242,7 +232,7 @@ export default function Home() {
   useEffect(() => {
     setProfile(null);
     setProfileError("");
-    if (!activeStore || demo) return;
+    if (!activeStore) return;
     let current = true;
     rpc<StoreProfile | null>("store_detail", { store_id: activeStore })
       .then((data) => {
@@ -437,17 +427,10 @@ export default function Home() {
           Sasta Dawa<span>{t.city}</span>
         </a>
         <p>{t.tagline}</p>
-        {(process.env.NEXT_PUBLIC_SHOP_URL || demo) && (
-          <a
-            href={
-              process.env.NEXT_PUBLIC_SHOP_URL || "http://localhost:3001/shop"
-            }
-          >
-            {t.shop}
-          </a>
+        {process.env.NEXT_PUBLIC_SHOP_URL && (
+          <a href={process.env.NEXT_PUBLIC_SHOP_URL}>{t.shop}</a>
         )}
       </header>
-      {demo && <aside className="notice">{t.demoNotice}</aside>}
       <section className="hero">
         <h1>{t.heading}</h1>
         <p>{t.intro}</p>
@@ -1224,9 +1207,7 @@ export default function Home() {
               <p>
                 {store.address} · {store.distance_km.toFixed(1)} km
               </p>
-              <p>
-                {store.badges.join(" · ")} {store.source === "demo" && "DEMO"}
-              </p>
+              <p>{store.badges.join(" · ")}</p>
               <p>
                 {store.pharmacist_name
                   ? `${t.pharmacist}: ${store.pharmacist_name}`
@@ -1283,7 +1264,7 @@ export default function Home() {
         )}
         {features.sharing && currentPlan && (
           <a
-            href={`https://wa.me/?text=${encodeURIComponent(`Sasta Dawa plan: ₹${currentPlan.total}, ${currentPlan.total_distance_km} km. Call stores to confirm. ${demo ? "DEMO DATA" : ""}`)}`}
+            href={`https://wa.me/?text=${encodeURIComponent(`Sasta Dawa plan: ₹${currentPlan.total}, ${currentPlan.total_distance_km} km. Call stores to confirm.`)}`}
           >
             {t.share}
           </a>
