@@ -17,6 +17,7 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "tsx --test apps/*/tests/*.test.ts",
     "test:e2e": "playwright test",
+    "test:shop": "playwright test --config apps/shop/playwright.config.ts",
     "format": "prettier --write .",
     "db:prepare": "python3 scripts/prepare_migrations.py",
     "db:start": "npm run db:prepare && supabase start",

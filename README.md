@@ -153,13 +153,14 @@ CONTRACT_DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:54322/postgres?s
   .venv/bin/python scripts/export_contracts.py
 ```
 
-CI checks application builds, types, lint, API/unit/browser tests, contract drift
-and a clean local-Supabase migration with database integration tests.
+CI checks application builds, types, lint and contract drift. Automated test
+execution in CI is currently disabled; tests remain available locally.
 
 ## Contracts and behavior
 
 - [PRD](docs/PRD.md), [requirement-to-file map](docs/requirements.md),
   [architecture and tradeoffs](docs/architecture.md).
+- [Shop implementation, new RPC handoff and pilot acceptance](docs/shop-implementation.md).
 - All eight public read RPCs and all nine PRD API routes are defined.
 - Exact quantities and licence/GSTIN data are unavailable to anonymous clients.
 - Purchases/adjustments/sales append movements. Sales lock the store and batches,

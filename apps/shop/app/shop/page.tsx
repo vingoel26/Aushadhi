@@ -1,265 +1,198 @@
-// Owner: Vinayak (P4 / shop auth, onboarding, stock, billing and reports)
+// Owner: Vinayak (P4 / authenticated shop shell and store-isolated workflows)
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
-import { LUCKNOW, type Medicine } from "@sasta/contracts";
-import { client, rpc, rows, supabase } from "../../lib/client";
-import { parseStockCSV, exportCSV, type StockRow } from "../../lib/csv";
+import { catalog, client, rows, rpc, supabase } from "../../lib/client";
+import type {
+  Batch,
+  Deal,
+  Invoice,
+  Reservation,
+  Run,
+  ShopMedicine,
+  Store,
+} from "../../lib/types";
+import { data, Field } from "../../components/common";
+import { Checkout, Receipt } from "../../components/checkout";
+import { Profile } from "../../components/profile";
+import { Inventory } from "../../components/inventory";
+import { CsvImport } from "../../components/csv-import";
+import { Deals } from "../../components/deals";
+import { History, Pickups } from "../../components/history";
 
-type Store = {
-  id: string;
-  name: string;
-  address: string;
-  pharmacist_name: string;
-  phone: string;
-};
-type Batch = {
-  id: string;
-  medicine_id: string;
-  batch_no: string;
-  expiry_date: string;
-  selling_price: number;
-};
-type Stock = {
-  medicine_id: string;
-  qty: number;
-  best_price: number;
-  nearest_expiry: string;
-  updated_at: string;
-};
-type Invoice = {
-  id: string;
-  invoice_no: number;
-  subtotal: number;
-  total: number;
-  discount: number;
-  payment_mode: string;
-  created_at: string;
-  items: {
-    medicine_id: string;
-    qty: number;
-    rate: number;
-    line_total: number;
-  }[];
-};
-type Reservation = {
-  id: string;
-  medicine_id: string;
-  qty: number;
-  status: string;
-  expires_at: string;
-};
-
-function fields(form: HTMLFormElement) {
-  return Object.fromEntries(new FormData(form).entries());
-}
-function Field({
-  name,
-  label,
-  type = "text",
-  value,
-  required = true,
-}: {
-  name: string;
-  label: string;
-  type?: string;
-  value?: string | number;
-  required?: boolean;
-}) {
-  return (
-    <label>
-      {label}
-      <input
-        name={name}
-        type={type}
-        defaultValue={value}
-        required={required}
-        step={type === "number" ? "any" : undefined}
-      />
-    </label>
-  );
-}
 export default function Shop() {
   const [session, setSession] = useState<Session | null>(null);
   const [stores, setStores] = useState<Store[]>([]);
   const [storeId, setStoreId] = useState("");
-  const [catalog, setCatalog] = useState<Medicine[]>([]);
-  const [stock, setStock] = useState<Stock[]>([]);
-  const [batches, setBatches] = useState<Batch[]>([]);
-  const [expiring, setExpiring] = useState<Batch[]>([]);
-  const [reservations, setReservations] = useState<Reservation[]>([]);
-  const [reports, setReports] = useState<Invoice[]>([]);
-  const [privateData, setPrivateData] = useState({ licence_no: "", gstin: "" });
-  const [cart, setCart] = useState<{ medicine_id: string; qty: number }[]>([]);
-  const [invoice, setInvoice] = useState<Invoice | null>(null);
-  const [csv, setCsv] = useState<{ rows: StockRow[]; errors: string[] } | null>(
-    null,
-  );
-  const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [query, setQuery] = useState("");
   const [tab, setTab] = useState("Inventory");
-  const selectedStore = stores.find((s) => s.id === storeId);
-  const name = (id: string) =>
-    catalog.find((m) => m.medicine_id === id)?.brand || id;
-  const rx = cart.some(
-    (i) => catalog.find((m) => m.medicine_id === i.medicine_id)?.rx_required,
-  );
-
-  async function action(work: () => Promise<void>) {
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const working = useRef(false);
+  const authEpoch = useRef(0);
+  const authUser = useRef<string | undefined>(undefined);
+  const run: Run = useCallback(async (work) => {
+    if (working.current) return;
+    const epoch = authEpoch.current;
+    working.current = true;
     setBusy(true);
     setError("");
     setMessage("");
     try {
       await work();
+      if (epoch === authEpoch.current)
+        setMessage("Saved / loaded successfully · सफल");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Request failed");
+      if (epoch === authEpoch.current)
+        setError(
+          e instanceof Error ? e.message : "Request failed / अनुरोध विफल",
+        );
     } finally {
+      working.current = false;
       setBusy(false);
     }
-  }
-  const refresh = useCallback(async () => {
-    if (!storeId) return;
-    const [stockRows, batchRows, alerts, secrets] = await Promise.all([
-      rows<Stock>("store_stock", storeId),
-      rows<Batch>("batches", storeId),
-      rpc<Batch[]>("list_expiring", { store_id: storeId, days: 30 }),
-      rows<{ licence_no: string; gstin: string }>("store_private", storeId),
-    ]);
-    setStock(stockRows);
-    setBatches(batchRows);
-    setExpiring(alerts);
-    setPrivateData(secrets[0] || { licence_no: "", gstin: "" });
-    if (process.env.NEXT_PUBLIC_ENABLE_RESERVATIONS === "true")
-      setReservations(await rows("reservations", storeId));
-    if (process.env.NEXT_PUBLIC_ENABLE_REPORTS === "true")
-      setReports(await rows("invoices", storeId));
-  }, [storeId]);
-  useEffect(() => {
-    if (!supabase) return;
-    void supabase.auth
-      .getSession()
-      .then(({ data }) => setSession(data.session));
-    const { data } = supabase.auth.onAuthStateChange((_, value) => {
-      setSession(value);
-      if (!value) {
-        setStores([]);
-        setStoreId("");
-        setCart([]);
-        setInvoice(null);
-      }
-    });
-    return () => data.subscription.unsubscribe();
   }, []);
   useEffect(() => {
+    if (!supabase) return;
+    const { data: listener } = supabase.auth.onAuthStateChange((_, value) => {
+      if (authUser.current !== value?.user.id) {
+        authUser.current = value?.user.id;
+        authEpoch.current++;
+        setStores([]);
+        setStoreId("");
+        setError("");
+        setMessage("");
+      }
+      setSession(value);
+    });
+    return () => listener.subscription.unsubscribe();
+  }, []);
+  useEffect(() => {
+    let active = true;
     if (session)
       rows<Store>("stores")
-        .then((data) => {
-          setStores(data);
-          setStoreId((current) => current || data[0]?.id || "");
+        .then((list) => {
+          if (active) {
+            setStores(list);
+            setStoreId((id) =>
+              list.some((s) => s.id === id) ? id : list[0]?.id || "",
+            );
+          }
         })
-        .catch((e: Error) => setError(e.message));
-  }, [session]);
-  useEffect(() => {
-    refresh().catch((e: Error) => setError(e.message));
-  }, [refresh]);
-  useEffect(() => {
-    if (!session) return;
-    const timer = setTimeout(() => {
-      rpc<Medicine[]>("search_medicines", { ...LUCKNOW, q: query, lim: 100 })
-        .then(setCatalog)
-        .catch((e: Error) => setError(e.message));
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [session, query]);
+        .catch((e: Error) => {
+          if (active) setError(e.message);
+        });
+    return () => {
+      active = false;
+    };
+  }, [session?.user.id]); // session refreshes do not discard the active cart
+  async function saved(id: string) {
+    setStores(await rows<Store>("stores"));
+    setStoreId(id);
+    setTab("Inventory");
+  }
   return (
     <main>
       <header>
         <h1>
-          Sasta Dawa <small>Shop portal / दुकान</small>
+          Sasta Dawa <small>Shop / दुकान</small>
         </h1>
         {session && (
           <button
+            disabled={busy}
             onClick={() =>
-              action(async () => {
-                await client().auth.signOut();
+              void run(async () => {
+                const { error } = await client().auth.signOut();
+                if (error) throw error;
               })
             }
           >
-            Sign out
+            Sign out / बाहर निकलें
           </button>
         )}
       </header>
       {!supabase && (
         <aside>
-          Local setup: start Supabase, then copy its API URL and anon key into{" "}
-          <code>apps/shop/.env.local</code>. Restart this app. Customer demo
-          search runs without credentials.
+          Configure Supabase URL and anon key in{" "}
+          <code>apps/shop/.env.local</code> to use the shop. / दुकान चलाने के लिए
+          Supabase सेट करें।
         </aside>
       )}
       {error && (
-        <p role="alert" className="error">
+        <p className="error" role="alert">
           {error}
         </p>
       )}
       {message && <p role="status">{message}</p>}
-      {busy && <p role="status">Working…</p>}
+      {busy && <p role="status">Working / काम जारी है…</p>}
       {!session ? (
         <section>
-          <h2>Shopkeeper sign in / प्रवेश</h2>
+          <h2>Sign in / प्रवेश</h2>
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              const data = fields(e.currentTarget);
-              void action(async () => {
+              const values = data(e.currentTarget);
+              void run(async () => {
                 const { error } = await client().auth.signInWithPassword({
-                  email: String(data.email),
-                  password: String(data.password),
+                  email: values.email,
+                  password: values.password,
                 });
                 if (error) throw error;
               });
             }}
           >
-            <Field name="email" label="Email" type="email" />
-            <Field name="password" label="Password" type="password" />
-            <button disabled={busy || !supabase}>Sign in</button>
+            <Field
+              label="Email / ईमेल"
+              name="email"
+              type="email"
+              autoComplete="email"
+            />
+            <Field
+              label="Password / पासवर्ड"
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              minLength={6}
+            />
+            <button disabled={busy || !supabase}>Sign in / प्रवेश करें</button>
             <button
               type="button"
               disabled={busy || !supabase}
               onClick={(e) => {
                 const form = e.currentTarget.form;
-                if (!form || !form.reportValidity()) return;
-                const data = fields(form);
-                void action(async () => {
+                if (!form?.reportValidity()) return;
+                const values = data(form);
+                void run(async () => {
                   const { error } = await client().auth.signUp({
-                    email: String(data.email),
-                    password: String(data.password),
+                    email: values.email,
+                    password: values.password,
                   });
                   if (error) throw error;
-                  setMessage(
-                    "Account created. Check your email if confirmation is enabled.",
+                  window.alert(
+                    "Check your email for confirmation / पुष्टि के लिए ईमेल देखें",
                   );
                 });
               }}
             >
-              Create account
+              Create account / खाता बनाएँ
             </button>
           </form>
         </section>
       ) : (
         <>
           <label>
-            Your store
+            Your store / आपकी दुकान
             <select
               value={storeId}
+              disabled={busy}
               onChange={(e) => {
                 setStoreId(e.target.value);
-                setCart([]);
-                setInvoice(null);
+                setTab("Inventory");
+                setError("");
+                setMessage("");
               }}
             >
-              <option value="">Choose a store</option>
+              <option value="">Add a store / दुकान जोड़ें</option>
               {stores.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -267,615 +200,233 @@ export default function Shop() {
               ))}
             </select>
           </label>
-          <details open={!stores.length}>
-            <summary>Onboard a store / दुकान जोड़ें</summary>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const data = fields(e.currentTarget);
-                void action(async () => {
-                  const id = await rpc<string>("onboard_store", {
-                    ...data,
-                    lat: Number(data.lat),
-                    lng: Number(data.lng),
-                    hours: {},
-                  });
-                  setStores(await rows("stores"));
-                  setStoreId(id);
-                  setMessage(
-                    "Store created. An admin can verify your profile.",
-                  );
-                });
-              }}
-            >
-              <Field name="name" label="Store name" />
-              <Field name="address" label="Address" />
-              <Field name="pincode" label="Pincode" />
-              <Field name="phone" label="Phone" type="tel" />
-              <Field
-                name="lat"
-                label="Map latitude"
-                type="number"
-                value={LUCKNOW.lat}
-              />
-              <Field
-                name="lng"
-                label="Map longitude"
-                type="number"
-                value={LUCKNOW.lng}
-              />
-              <Field name="pharmacist_name" label="Pharmacist name" />
-              <Field name="licence_no" label="Drug licence (private)" />
-              <Field
-                name="gstin"
-                label="GSTIN (private, optional)"
-                required={false}
-              />
-              <button disabled={busy}>Create store</button>
-            </form>
-          </details>
-          {storeId && (
-            <>
-              <nav>
-                {[
-                  "Inventory",
-                  "Quick sell",
-                  "CSV import",
-                  "Prices & deals",
-                  "Reservations",
-                  "Reports",
-                ]
-                  .filter(
-                    (item) =>
-                      (item !== "Reservations" ||
-                        process.env.NEXT_PUBLIC_ENABLE_RESERVATIONS ===
-                          "true") &&
-                      (item !== "Reports" ||
-                        process.env.NEXT_PUBLIC_ENABLE_REPORTS === "true"),
-                  )
-                  .map((item) => (
-                    <button
-                      key={item}
-                      aria-pressed={tab === item}
-                      onClick={() => setTab(item)}
-                    >
-                      {item}
-                    </button>
-                  ))}
-              </nav>
-              <label>
-                Find medicine / दवा खोजें
-                <input
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Brand or salt"
-                />
-              </label>
-              <datalist id="medicines">
-                {catalog.map((m) => (
-                  <option key={m.medicine_id} value={m.medicine_id}>
-                    {m.brand}
-                  </option>
-                ))}
-              </datalist>
-              {tab === "Inventory" && (
-                <section>
-                  <h2>Inventory / स्टॉक</h2>
-                  <div className="table">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Medicine</th>
-                          <th>Qty</th>
-                          <th>Best price</th>
-                          <th>Nearest expiry</th>
-                          <th>Updated</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {stock.map((s) => (
-                          <tr key={s.medicine_id}>
-                            <td>{name(s.medicine_id)}</td>
-                            <td>
-                              {s.qty}
-                              {s.qty <= 5 && " · LOW"}
-                            </td>
-                            <td>₹{s.best_price}</td>
-                            <td>{s.nearest_expiry}</td>
-                            <td>{new Date(s.updated_at).toLocaleString()}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  {!stock.length && <p>No stock yet. Add a purchase below.</p>}
-                  <h3>Expiry alerts</h3>
-                  {expiring.map((b) => (
-                    <p key={b.id}>
-                      {name(b.medicine_id)} · {b.batch_no} · {b.expiry_date}
-                    </p>
-                  ))}
-                  <h3>Add purchase / खरीद जोड़ें</h3>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const data = fields(e.currentTarget);
-                      void action(async () => {
-                        await rpc("add_stock", {
-                          ...data,
-                          store_id: storeId,
-                          qty: Number(data.qty),
-                          purchase_price: Number(data.purchase_price),
-                          selling_price: Number(data.selling_price),
-                          mrp: Number(data.mrp),
-                        });
-                        await refresh();
-                        setMessage("Purchase recorded. Stock updated.");
-                      });
-                    }}
-                  >
-                    <label>
-                      Medicine
-                      <select name="medicine_id" required>
-                        {catalog.map((m) => (
-                          <option key={m.medicine_id} value={m.medicine_id}>
-                            {m.brand}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <Field name="batch_no" label="Batch number" />
-                    <Field name="expiry" label="Expiry date" type="date" />
-                    <Field name="qty" label="Packs purchased" type="number" />
-                    <Field
-                      name="purchase_price"
-                      label="Purchase price per pack"
-                      type="number"
-                    />
-                    <Field
-                      name="selling_price"
-                      label="Selling price per pack"
-                      type="number"
-                    />
-                    <Field name="mrp" label="MRP per pack" type="number" />
-                    <button disabled={busy}>Add stock</button>
-                  </form>
-                  <h3>Stock adjustment (append-only)</h3>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const data = fields(e.currentTarget);
-                      void action(async () => {
-                        await rpc("adjust_stock", {
-                          store_id: storeId,
-                          batch_id: data.batch_id,
-                          qty: Number(data.qty),
-                        });
-                        await refresh();
-                      });
-                    }}
-                  >
-                    <label>
-                      Batch
-                      <select name="batch_id">
-                        {batches.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {name(b.medicine_id)} · {b.batch_no}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <Field
-                      name="qty"
-                      label="Signed quantity adjustment"
-                      type="number"
-                    />
-                    <button disabled={busy}>Record adjustment</button>
-                  </form>
-                </section>
-              )}
-              {tab === "Quick sell" && (
-                <section>
-                  <h2>Quick sell / बिक्री</h2>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (catalog.length === 1) {
-                        setCart((old) => [
-                          ...old,
-                          { medicine_id: catalog[0].medicine_id, qty: 1 },
-                        ]);
-                        setQuery("");
-                      } else
-                        setError(
-                          "Choose a unique barcode match before adding.",
-                        );
-                    }}
-                  >
-                    <label>
-                      USB barcode or exact medicine name
-                      <input
-                        value={query}
-                        onChange={(e) => setQuery(e.target.value)}
-                        autoComplete="off"
-                      />
-                    </label>
-                    <button>Add unique match</button>
-                  </form>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const data = fields(e.currentTarget);
-                      setCart((old) => [
-                        ...old,
-                        {
-                          medicine_id: String(data.medicine_id),
-                          qty: Number(data.qty),
-                        },
-                      ]);
-                    }}
-                  >
-                    <label>
-                      Medicine
-                      <select name="medicine_id" required>
-                        {catalog.map((m) => (
-                          <option key={m.medicine_id} value={m.medicine_id}>
-                            {m.brand}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <Field
-                      name="qty"
-                      label="Quantity (packs)"
-                      type="number"
-                      value={1}
-                    />
-                    <button>Add to sale</button>
-                  </form>
-                  {cart.map((item, i) => (
-                    <p key={i}>
-                      {name(item.medicine_id)} × {item.qty}{" "}
-                      <button
-                        onClick={() => setCart(cart.filter((_, n) => n !== i))}
-                      >
-                        Remove
-                      </button>
-                    </p>
-                  ))}
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const data = fields(e.currentTarget);
-                      void action(async () => {
-                        const result = await rpc<Invoice>("create_invoice", {
-                          store_id: storeId,
-                          items: cart,
-                          payment_mode: data.payment_mode,
-                          customer: null,
-                          discount: Number(data.discount),
-                          rx_details: rx
-                            ? {
-                                verified_by: data.verified_by,
-                                reference: data.reference,
-                              }
-                            : null,
-                        });
-                        setInvoice(result);
-                        setCart([]);
-                        await refresh();
-                        setMessage("Sale complete.");
-                      });
-                    }}
-                  >
-                    <label>
-                      Payment mode
-                      <select name="payment_mode">
-                        <option>cash</option>
-                        <option>upi</option>
-                        <option>card</option>
-                      </select>
-                    </label>
-                    <Field
-                      name="discount"
-                      label="Invoice discount ₹"
-                      type="number"
-                      value={0}
-                    />
-                    {rx && (
-                      <aside>
-                        <strong>
-                          Rx-only: inspect the original prescription before
-                          selling.
-                        </strong>
-                        <Field
-                          name="verified_by"
-                          label="Verifying pharmacist"
-                        />
-                        <Field
-                          name="reference"
-                          label="Prescription record reference (not image)"
-                        />
-                      </aside>
-                    )}
-                    <button disabled={busy || !cart.length}>
-                      Complete atomic sale
-                    </button>
-                  </form>
-                </section>
-              )}
-              {tab === "CSV import" && (
-                <section>
-                  <h2>CSV dry-run / आयात</h2>
-                  <p>
-                    Headers:
-                    medicine_id,batch_no,expiry,qty,purchase_price,selling_price,mrp
-                  </p>
-                  <input
-                    type="file"
-                    accept=".csv,text/csv"
-                    aria-label="Stock CSV"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file)
-                        void file
-                          .text()
-                          .then((text) => setCsv(parseStockCSV(text)));
-                    }}
-                  />
-                  {csv && (
-                    <>
-                      <p>
-                        {csv.rows.length} valid rows; {csv.errors.length}{" "}
-                        errors. No data has been written.
-                      </p>
-                      {csv.errors.map((e, i) => (
-                        <p key={i} className="error">
-                          {e}
-                        </p>
-                      ))}
-                      <button
-                        disabled={
-                          busy || !!csv.errors.length || !csv.rows.length
-                        }
-                        onClick={() =>
-                          action(async () => {
-                            await rpc("add_stock_bulk", {
-                              rows: csv.rows.map((r) => ({
-                                ...r,
-                                store_id: storeId,
-                              })),
-                            });
-                            setCsv(null);
-                            await refresh();
-                            setMessage("CSV imported atomically.");
-                          })
-                        }
-                      >
-                        Confirm import
-                      </button>
-                    </>
-                  )}
-                  <button
-                    onClick={() => {
-                      const url = URL.createObjectURL(
-                        new Blob([exportCSV(stock)], { type: "text/csv" }),
-                      );
-                      const link = document.createElement("a");
-                      link.href = url;
-                      link.download = "stock.csv";
-                      link.click();
-                      URL.revokeObjectURL(url);
-                    }}
-                  >
-                    Export stock CSV
-                  </button>
-                </section>
-              )}
-              {tab === "Prices & deals" && (
-                <section>
-                  <h2>Prices & deals</h2>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const data = fields(e.currentTarget);
-                      void action(async () => {
-                        await rpc("set_price", {
-                          store_id: storeId,
-                          batch_id: data.batch_id,
-                          price: Number(data.price),
-                        });
-                        await refresh();
-                        setMessage("Price updated.");
-                      });
-                    }}
-                  >
-                    <label>
-                      Batch
-                      <select name="batch_id">
-                        {batches.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {name(b.medicine_id)} · {b.batch_no} · ₹
-                            {b.selling_price}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <Field
-                      name="price"
-                      label="New selling price"
-                      type="number"
-                    />
-                    <button disabled={busy}>Update price</button>
-                  </form>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const data = fields(e.currentTarget);
-                      void action(async () => {
-                        await rpc("create_deal", {
-                          store_id: storeId,
-                          medicine_id: data.medicine_id,
-                          category: null,
-                          discount_pct: Number(data.discount_pct),
-                          valid_from: new Date(
-                            String(data.valid_from),
-                          ).toISOString(),
-                          valid_to: new Date(
-                            String(data.valid_to),
-                          ).toISOString(),
-                        });
-                        setMessage(
-                          "Deal published. Best active percentage discount applies; discounts do not stack.",
-                        );
-                      });
-                    }}
-                  >
-                    <label>
-                      Medicine
-                      <select name="medicine_id">
-                        {catalog.map((m) => (
-                          <option key={m.medicine_id} value={m.medicine_id}>
-                            {m.brand}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <Field
-                      name="discount_pct"
-                      label="Discount %"
-                      type="number"
-                    />
-                    <Field
-                      name="valid_from"
-                      label="Start"
-                      type="datetime-local"
-                    />
-                    <Field name="valid_to" label="End" type="datetime-local" />
-                    <button disabled={busy}>Publish deal</button>
-                  </form>
-                </section>
-              )}
-              {tab === "Reservations" && (
-                <section>
-                  <h2>Pickup holds</h2>
-                  {reservations.map((r) => (
-                    <article key={r.id}>
-                      {name(r.medicine_id)} × {r.qty} · {r.status} · expires{" "}
-                      {r.expires_at}
-                      {r.status === "pending" && (
-                        <button
-                          onClick={() =>
-                            action(async () => {
-                              await rpc("release_reservation", {
-                                reservation_id: r.id,
-                                expired: false,
-                              });
-                              await refresh();
-                            })
-                          }
-                        >
-                          Cancel & release
-                        </button>
-                      )}
-                      {r.status === "pending" && (
-                        <button
-                          disabled={busy}
-                          onClick={() =>
-                            action(async () => {
-                              const verified_by = window.prompt(
-                                "Pharmacist verifying pickup prescription (leave empty for OTC)",
-                              );
-                              const reference = verified_by
-                                ? window.prompt("Prescription record reference")
-                                : "";
-                              const result = await rpc<Invoice>(
-                                "confirm_reservation",
-                                {
-                                  reservation_id: r.id,
-                                  payment_mode: "cash",
-                                  rx_details:
-                                    verified_by && reference
-                                      ? { verified_by, reference }
-                                      : null,
-                                },
-                              );
-                              setInvoice(result);
-                              await refresh();
-                            })
-                          }
-                        >
-                          Confirm pickup & bill
-                        </button>
-                      )}
-                    </article>
-                  ))}
-                </section>
-              )}
-              {tab === "Reports" && (
-                <section>
-                  <h2>Daily sales</h2>
-                  <p>
-                    Today: ₹
-                    {reports
-                      .filter(
-                        (i) =>
-                          new Date(i.created_at).toDateString() ===
-                          new Date().toDateString(),
-                      )
-                      .reduce((sum, i) => sum + Number(i.total), 0)
-                      .toFixed(2)}
-                  </p>
-                  {reports.map((i) => (
-                    <p key={i.id}>
-                      #{i.invoice_no} · {i.created_at} · ₹{i.total}
-                    </p>
-                  ))}
-                </section>
-              )}
-            </>
+          {!storeId ? (
+            <Profile
+              key={session.user.id}
+              run={run}
+              busy={busy}
+              onSave={saved}
+            />
+          ) : (
+            <StoreWorkspace
+              key={`${session.user.id}:${storeId}`}
+              store={stores.find((s) => s.id === storeId)!}
+              tab={tab}
+              setTab={setTab}
+              run={run}
+              busy={busy}
+              saved={saved}
+              onError={setError}
+            />
           )}
         </>
       )}
-      {invoice && (
-        <section id="invoice">
-          <h2>{selectedStore?.name}</h2>
-          <p>
-            {selectedStore?.address}
-            <br />
-            {selectedStore?.phone}
-          </p>
-          <p>
-            Licence: {privateData.licence_no} · GSTIN:{" "}
-            {privateData.gstin || "Not supplied"}
-            <br />
-            Pharmacist: {selectedStore?.pharmacist_name}
-          </p>
-          <h3>Invoice #{invoice.invoice_no}</h3>
-          <p>{new Date(invoice.created_at).toLocaleString()}</p>
-          {invoice.items.map((i, n) => (
-            <p key={n}>
-              {name(i.medicine_id)} × {i.qty} @ ₹{i.rate} = ₹{i.line_total}
-            </p>
-          ))}
-          <p>
-            Subtotal ₹{invoice.subtotal}
-            <br />
-            Discount ₹{invoice.discount}
-            <br />
-            <strong>Total ₹{invoice.total}</strong>
-            <br />
-            Paid by {invoice.payment_mode}
-          </p>
-          <p>Billing-lite receipt. GST computation is not configured.</p>
-          <button onClick={() => window.print()}>Print 80 mm invoice</button>
-        </section>
-      )}
-      <footer>
-        Stock is an append-only ledger. Prices are per catalog pack. Confirm
-        billing and scheduled-drug record requirements with a licensed
-        pharmacist before real use.
-      </footer>
+      <details>
+        <summary>Help / सहायता</summary>
+        <ol>
+          <li>Add a shop and its hours. / दुकान और समय जोड़ें।</li>
+          <li>
+            Record purchases by batch or reviewed CSV. All quantities are packs.
+            / बैच या CSV से खरीद जोड़ें। मात्रा पैक में है।
+          </li>
+          <li>
+            Scan/search a medicine, check the cart and prescription, then
+            complete sale. / दवा खोजें, कार्ट और पर्चा जाँचें, फिर बिक्री करें।
+          </li>
+          <li>
+            Use invoice history to reprint. Never repeat a sale just to print. /
+            दोबारा प्रिंट के लिए बिल सूची खोलें, नई बिक्री न करें।
+          </li>
+          <li>
+            Check expired stock daily and record negative adjustments when
+            disposing of it. / एक्सपायर स्टॉक जाँचें और हटाने पर ऋणात्मक समायोजन करें।
+          </li>
+        </ol>
+      </details>
     </main>
+  );
+}
+
+function StoreWorkspace({
+  store,
+  tab,
+  setTab,
+  run,
+  busy,
+  saved,
+  onError,
+}: {
+  store: Store;
+  tab: string;
+  setTab: (tab: string) => void;
+  run: Run;
+  busy: boolean;
+  saved: (id: string) => Promise<void>;
+  onError: (error: string) => void;
+}) {
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [deals, setDeals] = useState<Deal[]>([]);
+  const [reservations, setReservations] = useState<Reservation[]>([]);
+  const [names, setNames] = useState<Record<string, ShopMedicine>>({});
+  const [secrets, setSecrets] = useState({ licence_no: "", gstin: "" });
+  const [location, setLocation] = useState<{ lat: number; lng: number } | null>(
+    null,
+  );
+  const [invoice, setInvoice] = useState<Invoice | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const generation = useRef(0);
+  const enabled = process.env.NEXT_PUBLIC_ENABLE_RESERVATIONS === "true";
+  const reports = process.env.NEXT_PUBLIC_ENABLE_REPORTS === "true";
+  const refresh = useCallback(async () => {
+    const version = ++generation.current;
+    const [stock, offers, privateRows, profile, holds] = await Promise.all([
+      rpc<Batch[]>("shop_inventory", { store_id: store.id }),
+      rows<Deal>("deals", store.id),
+      rows<{ licence_no: string; gstin: string }>("store_private", store.id),
+      rpc<{ lat: number; lng: number }>("store_detail", { store_id: store.id }),
+      enabled
+        ? rows<Reservation>("reservations", store.id)
+        : Promise.resolve([]),
+    ]);
+    const ids = [
+      ...new Set([
+        ...stock.map((b) => b.medicine_id),
+        ...offers.flatMap((d) => (d.medicine_id ? [d.medicine_id] : [])),
+        ...holds.map((r) => r.medicine_id),
+      ]),
+    ];
+    const medicines: ShopMedicine[] = [];
+    for (let i = 0; i < ids.length; i += 1000)
+      medicines.push(...(await catalog("", ids.slice(i, i + 1000))));
+    if (version !== generation.current) return;
+    setBatches(stock);
+    setDeals(offers);
+    setSecrets(privateRows[0] || { licence_no: "", gstin: "" });
+    setLocation(profile);
+    setReservations(holds);
+    setNames(Object.fromEntries(medicines.map((m) => [m.medicine_id, m])));
+    setLoaded(true);
+  }, [store.id, enabled]);
+  useEffect(() => {
+    let active = true;
+    refresh().catch((e: Error) => {
+      if (active) onError(e.message);
+    });
+    return () => {
+      active = false;
+      generation.current++;
+    };
+  }, [refresh, onError]);
+  const tabs = [
+    ["Inventory", "स्टॉक"],
+    ["Quick sell", "बिक्री"],
+    ["CSV import", "आयात"],
+    ["Prices & deals", "कीमत/ऑफ़र"],
+    ["Invoices", "बिल"],
+    ["Profile", "दुकान"],
+    ...(enabled ? [["Reservations", "आरक्षण"]] : []),
+    ...(reports ? [["Reports", "रिपोर्ट"]] : []),
+  ];
+  const onInvoice = (result: Invoice) => {
+    setInvoice(result);
+    // A refresh failure must not turn a committed sale into a failed checkout.
+    void refresh().catch((e: Error) =>
+      onError(`Sale saved; refresh failed / बिक्री सहेजी गई: ${e.message}`),
+    );
+  };
+  return (
+    <>
+      <nav>
+        {tabs.map(([key, label]) => (
+          <button
+            key={key}
+            aria-pressed={tab === key}
+            disabled={busy}
+            onClick={() => setTab(key)}
+          >
+            {key} / {label}
+          </button>
+        ))}
+        <button disabled={busy} onClick={() => void run(refresh)}>
+          Refresh / ताज़ा करें
+        </button>
+      </nav>
+      {!loaded ? (
+        <p>Loading store / दुकान लोड हो रही है…</p>
+      ) : (
+        <>
+          {tab === "Inventory" && (
+            <Inventory
+              storeId={store.id}
+              batches={batches}
+              run={run}
+              busy={busy}
+              refresh={refresh}
+            />
+          )}
+          {/* Keep checkout mounted across tabs so history checks cannot discard a pending request. */}
+          <div hidden={tab !== "Quick sell"}>
+            <Checkout
+              storeId={store.id}
+              batches={batches}
+              run={run}
+              busy={busy}
+              onInvoice={onInvoice}
+            />
+          </div>
+          {tab === "CSV import" && (
+            <CsvImport
+              storeId={store.id}
+              batches={batches}
+              run={run}
+              busy={busy}
+              refresh={refresh}
+            />
+          )}
+          {tab === "Prices & deals" && (
+            <Deals
+              storeId={store.id}
+              batches={batches}
+              deals={deals}
+              names={names}
+              run={run}
+              busy={busy}
+              refresh={refresh}
+            />
+          )}
+          {tab === "Profile" && location && (
+            <Profile
+              store={store}
+              location={location}
+              secrets={secrets}
+              run={run}
+              busy={busy}
+              onSave={saved}
+            />
+          )}
+          {(tab === "Invoices" || tab === "Reports") && (
+            <History
+              storeId={store.id}
+              batches={batches}
+              reports={tab === "Reports"}
+              run={run}
+              busy={busy}
+              onInvoice={onInvoice}
+            />
+          )}
+          {tab === "Reservations" && enabled && (
+            <Pickups
+              reservations={reservations}
+              names={names}
+              run={run}
+              busy={busy}
+              refresh={refresh}
+              onInvoice={onInvoice}
+            />
+          )}
+        </>
+      )}
+      {invoice && <Receipt invoice={invoice} />}
+    </>
   );
 }
