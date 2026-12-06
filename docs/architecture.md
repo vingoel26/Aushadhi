@@ -99,6 +99,59 @@ Scoped login roles inherit these group roles. SQL SECURITY DEFINER functions
 use an empty search_path and schema-qualified objects. Anonymous table access
 and default PUBLIC function execution are revoked.
 
+## RPC performance audit (P1-6, pre-measurement)
+
+Indexes present: `medicines` GIN `search_tsv`, GIN trigram `brand`,
+`(salt_key, form)`; `stores` GIST `geog` + owner; `store_stock` PK
+`(store_id, medicine_id)`; `batches` unique `(store_id, medicine_id, …)`
+(left-prefix serves store+medicine lookups); `stock_movements(batch_id)`.
+`scripts/perf_rpcs.py` measures all eight public RPCs (p50/p95 vs the
+500 ms target, plus `EXPLAIN` seq-scan report) once the Step 1/4 data is
+loaded — seed-only numbers are not evidence. Static hot spots to confirm
+by measurement before any rewrite:
+
+- `search_medicines`: OR across tsvector/ILIKE/trigram/barcode/category
+  predicates defeats single-index scans, and the lateral
+  `medicine_store_prices()` runs per matching medicine before `LIMIT`.
+  Candidate fix if measured hot: materialise the limited id page first,
+  then compute prices only for that page (additive, output unchanged).
+- `effective_price()` (ledger, per batch): joins `deals` by
+  `(store_id, medicine_id|category)` with no `deals` index; deals are
+  few per store at pilot scale. Candidate: `deals(store_id, medicine_id)`.
+- `batch_qty()` is a correlated sum over movements (indexed by batch);
+  `medicine_store_prices` may evaluate it twice per batch and
+  `refresh_stock` three times (write path, Vinayak's domain).
+
+## Pharmacist trust badges (P1-10)
+
+Controlled vocabulary, displayed verbatim by the customer UI
+(`badges.join(" · ")`, plus a `DEMO` suffix for `source='demo'`):
+
+| Badge               | Rule                                                                                                                                                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Demo store`        | Synthetic data only; seeded demo stores carry it. Never a trust claim.                                                                                                                                                                              |
+| `Verified pharmacy` | Only together with `verified=true`, set by an admin after checking the licence collected in `store_private` and a named `pharmacist_name`. OSM/demo stores have no `store_private` row and cannot be verified until pilot verification creates one. |
+
+Enforcement: `20260101000700_store_trust.sql` CHECKs (badge vocabulary,
+demo ⇒ never verified, verified ⇒ pharmacist named). Shop owners cannot
+set `verified`/`badges` at all — `onboard_store` does not accept them and
+`admin_all` is the only broad write policy. Remaining admin process
+(licence check before flipping `verified`) is documented here, not
+expressible as a CHECK across tables.
+
+## Reference prices (P1-4) — known contract gap
+
+`db/seed/import_reference_prices.py` loads one `reference_prices` row per
+`(salt_key, Jan Aushadhi drug_code)` with provenance in `source`. 55
+salt_keys have conflicting MRPs across packs/forms (e.g. pregabalin:75mg
+10's at both 22.69 and 24.96; tramadol:50mg as a 1 ml injection and as
+10's tablets). Neither `salt_key` nor `reference_prices` carries form or
+pack/unit size, so collapsing to one ceiling per salt would destroy
+information. Until a `contract-change` (additive `form`/`unit_size`
+columns, then ceiling semantics in `generic_alternatives`) is agreed with
+Rohan/Vaidik, `savings_pct` stays MRP-based and no RPC reads ceilings.
+The importer reports every conflict instead of dropping rows silently.
+
 ## Starter scope and release gates
 
 The repository supplies actual implementation paths, not simulated invoices or

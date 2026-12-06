@@ -9,6 +9,8 @@ excluded = {
     ".hypothesis", ".agents", "data", "data_out",
 }
 out = ROOT / "docs/repository-files.md"
+# Generated data artifacts (git-ignored) are reproducible outputs, not source.
+generated = {"db/seed/catalog_prepared.csv", "db/seed/rx_worklist.csv"}
 files = sorted(
     p for p in ROOT.rglob("*")
     if p.is_file() and not any(part in excluded for part in p.relative_to(ROOT).parts)
@@ -16,6 +18,7 @@ files = sorted(
     and p != out and p.name not in {".env", ".env.local", "skills-lock.json"}
     and not p.name.endswith((".pyc", ".tsbuildinfo"))
     and "supabase/migrations" not in str(p)
+    and p.relative_to(ROOT).as_posix() not in generated
 )
 
 

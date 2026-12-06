@@ -14,6 +14,8 @@ test-results/
 supabase/.temp/
 supabase/.branches/
 supabase/migrations/
+db/seed/catalog_prepared.csv
+db/seed/rx_worklist.csv
 dist/
 *.egg-info/
 .hypothesis/

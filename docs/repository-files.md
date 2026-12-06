@@ -62,7 +62,8 @@ sasta-dawa/
 │   │   ├── catalog/
 │   │   │   ├── 20260101000100_catalog.sql
 │   │   │   ├── 20260101000400_public_rpcs.sql
-│   │   │   └── 20260101000500_permissions.sql
+│   │   │   ├── 20260101000500_permissions.sql
+│   │   │   └── 20260101000700_store_trust.sql
 │   │   ├── intel/
 │   │   │   └── 20260101000300_intel.sql
 │   │   └── ledger/
@@ -71,9 +72,21 @@ sasta-dawa/
 │   ├── seed/
 │   │   ├── dev.sql
 │   │   ├── import_catalog.py
-│   │   └── import_osm.py
+│   │   ├── import_demo_offers.py
+│   │   ├── import_osm.py
+│   │   ├── import_reference_prices.py
+│   │   ├── prepare_catalog.py
+│   │   └── prepare_rx_worklist.py
 │   └── tests/
-│       └── test_database.py
+│       ├── test_database.py
+│       ├── test_import_catalog.py
+│       ├── test_import_demo_offers.py
+│       ├── test_import_osm.py
+│       ├── test_import_reference_prices.py
+│       ├── test_perf_rpcs.py
+│       ├── test_prepare_catalog.py
+│       ├── test_prepare_rx_worklist.py
+│       └── test_realtime_contract.py
 ├── docs/
 │   ├── PRD.md
 │   ├── architecture.md
@@ -101,6 +114,7 @@ sasta-dawa/
 ├── scripts/
 │   ├── export_contracts.py
 │   ├── ownership.py
+│   ├── perf_rpcs.py
 │   ├── prepare_migrations.py
 │   ├── provision_api_roles.py
 │   └── repository_files.py
@@ -125,6 +139,7 @@ sasta-dawa/
 │       │   ├── common.py
 │       │   ├── eval_matcher.py
 │       │   ├── generate_offers.py
+│       │   ├── generate_offers_dense.py
 │       │   ├── prepare_catalog.py
 │       │   ├── prepare_jan_aushadhi.py
 │       │   ├── prepare_osm_stores.py
@@ -177,6 +192,10 @@ SUPABASE_ANON_KEY=
 SUPABASE_SERVICE_ROLE_KEY=
 DATABASE_READONLY_URL=
 DATABASE_SERVICE_URL=
+# Operator-only (offline imports, contract export, perf); never expose to apps.
+# DATABASE_ADMIN_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres
+# CONTRACT_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres?sslmode=disable
+# DATABASE_URL=postgresql://sasta_reader:...@127.0.0.1:54322/postgres  # scripts/perf_rpcs.py
 OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4.1-mini
 OPENAI_BASE_URL=https://api.openai.com/v1
@@ -217,6 +236,9 @@ jobs:
       - run: npm run typecheck && npm test && npm run lint
       - run: ruff check services/api scripts db/seed
       - run: pytest services/api/tests
+      # Database-independent db/tests (importers, worklist, realtime contract,
+      # perf harness); DB integration tests self-skip without TEST_DATABASE_URL.
+      - run: pytest db/tests
       - run: npm run build
       - run: python scripts/export_contracts.py
       - run: git diff --exit-code packages/contracts/openapi.yaml
@@ -264,6 +286,8 @@ test-results/
 supabase/.temp/
 supabase/.branches/
 supabase/migrations/
+db/seed/catalog_prepared.csv
+db/seed/rx_worklist.csv
 dist/
 *.egg-info/
 .hypothesis/
@@ -445,22 +469,23 @@ ignored build/dependency artifacts.
 
 ## Commands
 
-| Command                                               | Purpose                                               |
-| ----------------------------------------------------- | ----------------------------------------------------- |
-| `make setup`                                          | Install npm workspaces and Python virtual environment |
-| `make dev`                                            | Both Next.js dev servers                              |
-| `make api`                                            | FastAPI with reload                                   |
-| `npm run build`                                       | Production builds for both web apps                   |
-| `npm run typecheck`                                   | Strict TypeScript checks                              |
-| `npm test`                                            | Customer freshness and shop CSV tests                 |
-| `.venv/bin/pytest services/api/tests`                 | API tests and optimizer properties                    |
-| `npx playwright install chromium && npm run test:e2e` | Browser journey                                       |
-| `npm run lint`                                        | ESLint and formatting checks                          |
-| `npm run format`                                      | Format supported source files                         |
-| `.venv/bin/ruff check services/api scripts db/seed`   | Python lint                                           |
-| `npm run db:start` / `npm run db:reset`               | Local Supabase lifecycle                              |
-| `make contracts`                                      | Export OpenAPI and generate TypeScript API types      |
-| `npm run docs:files`                                  | Rebuild full-code documentation                       |
+| Command                                                | Purpose                                                      |
+| ------------------------------------------------------ | ------------------------------------------------------------ |
+| `make setup`                                           | Install npm workspaces and Python virtual environment        |
+| `make dev`                                             | Both Next.js dev servers                                     |
+| `make api`                                             | FastAPI with reload                                          |
+| `npm run build`                                        | Production builds for both web apps                          |
+| `npm run typecheck`                                    | Strict TypeScript checks                                     |
+| `npm test`                                             | Customer freshness and shop CSV tests                        |
+| `.venv/bin/pytest services/api/tests`                  | API tests and optimizer properties                           |
+| `npx playwright install chromium && npm run test:e2e`  | Browser journey                                              |
+| `npm run lint`                                         | ESLint and formatting checks                                 |
+| `npm run format`                                       | Format supported source files                                |
+| `.venv/bin/ruff check services/api scripts db/seed`    | Python lint                                                  |
+| `npm run db:start` / `npm run db:reset`                | Local Supabase lifecycle                                     |
+| `make contracts`                                       | Export OpenAPI and generate TypeScript API types             |
+| `DATABASE_URL=… .venv/bin/python scripts/perf_rpcs.py` | Measure public-RPC p95 + EXPLAIN seq scans (needs loaded DB) |
+| `npm run docs:files`                                   | Rebuild full-code documentation                              |
 
 Database integration tests (use a disposable local database):
 
@@ -523,10 +548,39 @@ The seed intentionally contains three synthetic medicines and two demo stores,
 not 2,000 invented real products.
 
 ```bash
+# Bridge P3's normalized catalog (services/api/data_out/) into importer format.
+# Dry-run only: prints a QA report and writes git-ignored catalog_prepared.csv.
+# Defaults: curated 10,000-row slice, Jan Aushadhi group as category where
+# mapped (else Uncategorized). No repo dataset provides Rx status, so unknown
+# salt_keys default to rx_required=true; pass a pharmacist-confirmed
+# --rx-map salt_key,rx_required,schedule CSV to override per salt_key.
+.venv/bin/python db/seed/prepare_catalog.py
+
+# No repo dataset provides Rx status. Generate the pharmacist worklist for the
+# prepared slice (one row per salt_key), fill rx_required/schedule, validate,
+# then rebuild the catalog with --rx-map (blank rows keep the safe default).
+.venv/bin/python db/seed/prepare_rx_worklist.py
+.venv/bin/python db/seed/prepare_rx_worklist.py --validate db/seed/rx_worklist.csv
+.venv/bin/python db/seed/prepare_catalog.py --rx-map db/seed/rx_worklist.csv
+
+# Reference prices (Jan Aushadhi ceilings): dry-run QA report by default.
+# One row per (salt_key, drug_code); conflicting MRPs across packs/forms are
+# reported and preserved, not collapsed (see docs/architecture.md).
+.venv/bin/python db/seed/import_reference_prices.py
+
 .venv/bin/python db/seed/import_catalog.py catalog.csv \
   --source 'dataset provenance' --licence 'verified reuse licence'
 # Add --commit only after reviewing the printed QA report.
 .venv/bin/python db/seed/import_osm.py pharmacies-overpass.json
+
+# Stores + demo offers (CSV path: pharmacies only by default, verified=false
+# forced, OSM store_ids preserved). Offers load as batches + purchase
+# movements, never direct store_stock inserts; run once after a DB reset.
+# Force-include offer medicines in the slice first (see prepare_catalog.py):
+.venv/bin/python db/seed/prepare_catalog.py \
+  --include-medicines services/api/data_out/offers_dense.csv
+.venv/bin/python db/seed/import_osm.py services/api/data_out/stores_osm.csv
+.venv/bin/python db/seed/import_demo_offers.py
 ```
 
 Imports require `DATABASE_ADMIN_URL` only when committing. Catalog CSV columns
@@ -3556,6 +3610,29 @@ grant execute on function
 
 ````
 
+## `db/migrations/catalog/20260101000700_store_trust.sql`
+
+````sql
+-- Owner: Anjali (P1 / pharmacist trust badge rules, P1-10)
+-- Controlled badge vocabulary (displayed verbatim by the customer UI):
+--   'Demo store'        synthetic data, never a trust claim
+--   'Verified pharmacy' set only with verified=true (admin process, see
+--                       docs/architecture.md); shop owners cannot set
+--                       verified/badges through onboard_store at all.
+alter table public.stores
+  add constraint stores_badges_allowed
+    check (badges <@ array['Demo store', 'Verified pharmacy']::text[]);
+-- A demo-labelled store must never present as verified.
+alter table public.stores
+  add constraint stores_demo_never_verified
+    check (source <> 'demo' or not verified);
+-- Verified trust signal requires a named pharmacist.
+alter table public.stores
+  add constraint stores_verified_has_pharmacist
+    check (not verified or pharmacist_name is not null);
+
+````
+
 ## `db/migrations/intel/20260101000300_intel.sql`
 
 ````sql
@@ -3892,6 +3969,7 @@ import csv
 import json
 import os
 import re
+import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -3909,7 +3987,7 @@ def main():
     parser.add_argument("--licence", required=True, help="Reuse licence verified by the importer")
     parser.add_argument("--commit", action="store_true")
     args = parser.parse_args()
-    clean, errors, seen = [], [], set()
+    clean, errors, seen, ids, seen_ids = [], [], set(), [], set()
     with args.csv.open(newline="") as handle:
         for line, row in enumerate(csv.DictReader(handle), 2):
             try:
@@ -3928,6 +4006,15 @@ def main():
                 mrp = Decimal(row["mrp"])
                 if mrp < 0:
                     raise ValueError("MRP cannot be negative")
+                # Optional upstream medicine_id: preserved so demo offers /
+                # other deterministic references keep resolving after load.
+                medicine_id = (row.get("medicine_id") or "").strip() or None
+                if medicine_id:
+                    uuid.UUID(medicine_id)  # ValueError -> row error below
+                    if medicine_id in seen_ids:
+                        raise ValueError("Duplicate medicine_id")
+                    seen_ids.add(medicine_id)
+                ids.append(medicine_id)
                 clean.append(tuple(row[k].strip() for k in required) + (
                     json.dumps(composition), "|".join(salts), row["rx_required"] == "true", mrp,
                     row.get("schedule") or None, row.get("barcode") or None,
@@ -3939,12 +4026,22 @@ def main():
     if errors:
         raise SystemExit(1)
     if args.commit:
+        if any(ids) and not all(ids):
+            raise SystemExit("medicine_id must be present on every row or on none; "
+                             "mixed files would silently mint new ids for some rows")
         with psycopg.connect(os.environ["DATABASE_ADMIN_URL"]) as db:
             with db.cursor() as cursor:
-                cursor.executemany(
-                    "insert into public.medicines(brand,generic_name,strength,form,pack_size,manufacturer,category,"
-                    "composition,salt_key,rx_required,mrp,schedule,barcode,is_jan_aushadhi) "
-                    "values(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s)", clean)
+                if all(ids):
+                    cursor.executemany(
+                        "insert into public.medicines(id,brand,generic_name,strength,form,pack_size,manufacturer,category,"
+                        "composition,salt_key,rx_required,mrp,schedule,barcode,is_jan_aushadhi) "
+                        "values(%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s)",
+                        [(med_id, *values) for med_id, values in zip(ids, clean, strict=True)])
+                else:
+                    cursor.executemany(
+                        "insert into public.medicines(brand,generic_name,strength,form,pack_size,manufacturer,category,"
+                        "composition,salt_key,rx_required,mrp,schedule,barcode,is_jan_aushadhi) "
+                        "values(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s)", clean)
 
 
 if __name__ == "__main__":
@@ -3952,37 +4049,937 @@ if __name__ == "__main__":
 
 ````
 
+## `db/seed/import_demo_offers.py`
+
+````py
+# Owner: Anjali (P1 / labelled demo offers loader)
+"""Load synthetic demo offers as batches + purchase movements (P1-8).
+
+Input: P3's ``offers_dense.csv`` (source='demo'; deterministic upstream
+medicine/store ids). Each offer becomes ONE batch (selling_price=price,
+purchase_price=80% of price, mirroring ``db/seed/dev.sql``) plus ONE
+purchase stock movement — never direct ``store_stock`` inserts, so the
+ledger invariant (stock = signed movements) holds via the existing
+trigger. The upstream approximate ``availability`` column is NOT stored;
+public buckets are derived from quantity at query time. Mismatches
+between the column and qty are counted in QA.
+
+Dry-run by default. ``--commit`` inserts batches then movements in a
+single transaction: run it once on a freshly reset database (re-running
+without a reset will conflict on batch ids and roll back, loudly).
+"""
+
+import argparse
+import csv
+import json
+import os
+import sys
+import uuid
+from collections import Counter
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BATCH_NS = uuid.uuid5(uuid.NAMESPACE_URL, "https://sasta-dawa.invalid/demo-batches")
+
+
+def build_batches(offers, store_ids=None, medicine_ids=None, expiry=None):
+    """Validate offers and build batch dicts, sorted deterministically."""
+    stats, batches, seen = Counter(), [], set()
+    stats["input_rows"] = len(offers)
+    valid = []
+    for row in offers:
+        if (row.get("source") or "").strip() != "demo":
+            stats["skipped_non_demo_source"] += 1
+            continue
+        store_id = (row.get("store_id") or "").strip()
+        medicine_id = (row.get("medicine_id") or "").strip()
+        if store_ids is not None and store_id not in store_ids:
+            stats["skipped_unknown_store"] += 1
+            continue
+        if medicine_ids is not None and medicine_id not in medicine_ids:
+            stats["skipped_medicine_not_in_catalog"] += 1
+            continue
+        try:
+            qty = int((row.get("qty") or "").strip())
+        except ValueError:
+            stats["skipped_invalid_qty_or_price"] += 1
+            continue
+        if qty == 0:  # out-of-stock offer: no batch/movement to load
+            stats["skipped_out_of_stock"] += 1
+            continue
+        try:
+            price = Decimal((row.get("price") or "").strip())
+            mrp = Decimal((row.get("mrp") or "").strip())
+            if qty < 0 or price <= 0 or mrp <= 0 or price > mrp:
+                raise InvalidOperation
+        except InvalidOperation:
+            stats["skipped_invalid_qty_or_price"] += 1
+            continue
+        pair = (store_id, medicine_id)
+        if pair in seen:
+            stats["skipped_duplicate_store_medicine"] += 1
+            continue
+        seen.add(pair)
+        if ((qty <= 5) != ((row.get("availability") or "").strip() == "low")):
+            stats["availability_column_mismatch"] += 1
+        valid.append((store_id, medicine_id, qty, price, mrp))
+    for index, (store_id, medicine_id, qty, price, mrp) in enumerate(
+            sorted(valid), start=1):
+        batches.append({
+            "id": str(uuid.uuid5(BATCH_NS, f"{store_id}:{medicine_id}")),
+            "store_id": store_id, "medicine_id": medicine_id,
+            "batch_no": f"DEMO-{index:04d}", "expiry_date": expiry,
+            "mrp": str(mrp),
+            "purchase_price": str((price * Decimal("0.8")).quantize(Decimal("0.01"))),
+            "selling_price": str(price), "_qty": qty,
+        })
+    stats["batches"] = len(batches)
+    return batches, stats
+
+
+def load_id_set(path, column, amenity_pharmacy_only=False):
+    """IDs from a CSV, optionally restricted to pharmacy rows (stores)."""
+    ids = set()
+    if not path or not path.exists():
+        return ids
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            if amenity_pharmacy_only and (row.get("amenity") or "").strip() != "pharmacy":
+                continue
+            value = (row.get(column) or "").strip()
+            if value:
+                ids.add(value)
+    return ids
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv", type=Path, nargs="?",
+                        default=ROOT / "services/api/data_out/offers_dense.csv")
+    parser.add_argument("--stores", type=Path,
+                        default=ROOT / "services/api/data_out/stores_osm.csv",
+                        help="Store CSV whose pharmacy ids are accepted")
+    parser.add_argument("--catalog", type=Path,
+                        default=ROOT / "db/seed/catalog_prepared.csv",
+                        help="Prepared catalog whose medicine_ids are accepted")
+    parser.add_argument("--expiry-days", type=int, default=365)
+    parser.add_argument("--commit", action="store_true")
+    args = parser.parse_args()
+
+    if not args.catalog.exists():
+        print(json.dumps({"error": f"catalog not found: {args.catalog}",
+                          "hint": "run prepare_catalog.py --include-medicines "
+                                  "on the offers file first"}), file=sys.stderr)
+        return 2
+    expiry = (date.today() + timedelta(days=args.expiry_days)).isoformat()
+    with args.csv.open(newline="") as handle:
+        offers = list(csv.DictReader(handle))
+    store_ids = load_id_set(args.stores, "store_id", amenity_pharmacy_only=True)
+    medicine_ids = load_id_set(args.catalog, "medicine_id")
+    batches, stats = build_batches(offers, store_ids, medicine_ids, expiry=expiry)
+    print(json.dumps({
+        "input": str(args.csv), "expiry_date": expiry,
+        "offer_medicines_not_in_catalog": sorted(
+            {(o.get("medicine_id") or "").strip() for o in offers} - medicine_ids - {""}),
+        "stats": dict(sorted(stats.items())),
+        "note": "Dry-run: batches + one purchase movement each, on commit. "
+                "Run once after a database reset.",
+    }, indent=2))
+    if args.commit:
+        if not batches:
+            print("Nothing to commit.", file=sys.stderr)
+            return 1
+        import psycopg
+
+        with psycopg.connect(os.environ["DATABASE_ADMIN_URL"]) as db:
+            with db.cursor() as cursor:
+                cursor.executemany(
+                    "insert into public.batches(id,store_id,medicine_id,batch_no,expiry_date,"
+                    "mrp,purchase_price,selling_price) values(%s,%s,%s,%s,%s,%s,%s,%s)",
+                    [(b["id"], b["store_id"], b["medicine_id"], b["batch_no"],
+                      b["expiry_date"], b["mrp"], b["purchase_price"], b["selling_price"])
+                     for b in batches])
+                cursor.executemany(
+                    "insert into public.stock_movements(store_id,batch_id,type,qty) "
+                    "values(%s,%s,'purchase',%s)",
+                    [(b["store_id"], b["id"], b["_qty"]) for b in batches])
+        print(f"Committed {len(batches)} demo batches+movement pairs (source stores/medicines as-is).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+````
+
 ## `db/seed/import_osm.py`
 
 ````py
 # Owner: Anjali (P1 / OpenStreetMap store import, ODbL attribution)
-"""Import a downloaded Overpass pharmacy JSON export; no marketplace scraping."""
+"""Import pharmacy locations from OpenStreetMap; no marketplace scraping.
+
+Two inputs:
+* Overpass JSON export (``amenity=pharmacy`` elements), as before.
+* P3's ``stores_osm.csv`` (Step 4): pharmacies only by default —
+  its 266 hospitals are map test points, not pharmacies, and are
+  skipped unless ``--include-hospitals`` is given. CSV ``store_id``
+  values are preserved so demo offers keep resolving, and every row
+  is inserted with ``verified=false`` regardless of the CSV flag:
+  OSM presence is not verification (3–5 pilot shops are a gate).
+
+Dry-run by default (prints a JSON QA report); ``--commit`` inserts
+via ``DATABASE_ADMIN_URL``. Source: OpenStreetMap contributors, ODbL.
+"""
 import argparse
+import csv
 import json
 import os
+import uuid
+from collections import Counter
 from pathlib import Path
-import psycopg
 
-parser = argparse.ArgumentParser()
-parser.add_argument("file", type=Path)
-parser.add_argument("--commit", action="store_true")
-args = parser.parse_args()
-rows = []
-for element in json.loads(args.file.read_text()).get("elements", []):
-    tags = element.get("tags", {})
-    center = element.get("center", element)
-    if tags.get("amenity") != "pharmacy" or not tags.get("name") or "lat" not in center:
-        continue
-    rows.append((tags["name"], tags.get("addr:street", "Location from OpenStreetMap"),
-                 tags.get("addr:postcode", ""), tags.get("phone", ""),
-                 center["lon"], center["lat"]))
-print(f"{len(rows)} pharmacy locations. Source: OpenStreetMap contributors, ODbL. Verify before marking verified.")
-if args.commit:
-    with psycopg.connect(os.environ["DATABASE_ADMIN_URL"]) as db:
-        with db.cursor() as cursor:
-            cursor.executemany("insert into public.stores(name,address,pincode,phone,geog,source) "
-                               "values(%s,%s,%s,%s,extensions.st_setsrid(extensions.st_makepoint(%s,%s),4326),'osm')",
-                               rows)
+ATTRIBUTION = "Source: OpenStreetMap contributors, ODbL. Verify before marking verified."
+
+
+def _valid_coords(row):
+    try:
+        lat, lng = float(row["lat"]), float(row["lng"])
+    except (TypeError, ValueError):
+        return False
+    return -90 <= lat <= 90 and -180 <= lng <= 180
+
+
+def load_json_rows(path):
+    stats, rows = Counter(), []
+    for element in json.loads(path.read_text()).get("elements", []):
+        tags = element.get("tags", {})
+        center = element.get("center", element)
+        if tags.get("amenity") != "pharmacy" or not tags.get("name") or "lat" not in center:
+            stats["skipped_non_pharmacy_or_incomplete"] += 1
+            continue
+        candidate = {"store_id": None, "name": tags["name"],
+                     "address": tags.get("addr:street", "Location from OpenStreetMap"),
+                     "city": "Lucknow", "pincode": tags.get("addr:postcode", ""),
+                     "phone": tags.get("contact:phone", tags.get("phone", "")),
+                     "hours": {}, "lat": center["lat"], "lng": center["lon"]}
+        if not _valid_coords(candidate):
+            stats["skipped_invalid_coordinates"] += 1
+            continue
+        rows.append(candidate)
+    return rows, stats
+
+
+def load_csv_rows(path, include_hospitals=False):
+    stats, rows = Counter(), []
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            amenity = (row.get("amenity") or "").strip()
+            allowed = {"pharmacy", "hospital"} if include_hospitals else {"pharmacy"}
+            if amenity not in allowed:
+                stats[f"skipped_amenity_{amenity or 'blank'}"] += 1
+                continue
+            if not (row.get("name") or "").strip() or not _valid_coords(row):
+                stats["skipped_incomplete_or_invalid_coordinates"] += 1
+                continue
+            store_id = (row.get("store_id") or "").strip() or None
+            if store_id:
+                try:
+                    uuid.UUID(store_id)
+                except ValueError:
+                    stats["skipped_invalid_store_id"] += 1
+                    continue
+            if (row.get("verified") or "").strip().lower() == "true":
+                stats["csv_verified_true_forced_false"] += 1
+            hours = {}
+            raw_hours = (row.get("hours") or "").strip()
+            if raw_hours:
+                try:
+                    parsed = json.loads(raw_hours)
+                    if isinstance(parsed, dict):
+                        hours = parsed
+                    else:
+                        stats["bad_hours_ignored"] += 1
+                except ValueError:
+                    stats["bad_hours_ignored"] += 1
+            city = (row.get("city") or "").strip() or "Lucknow"
+            rows.append({
+                "store_id": store_id, "name": row["name"].strip(),
+                "address": (row.get("address") or "").strip() or city,
+                "city": city, "pincode": (row.get("pincode") or "").strip(),
+                "phone": (row.get("phone") or "").strip(), "hours": hours,
+                "lat": float(row["lat"]), "lng": float(row["lng"]),
+            })
+    return rows, stats
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--include-hospitals", action="store_true",
+                        help="CSV only: also load hospitals (demo map points)")
+    parser.add_argument("--commit", action="store_true")
+    args = parser.parse_args()
+
+    if args.file.suffix.lower() == ".csv":
+        rows, stats = load_csv_rows(args.file, args.include_hospitals)
+        fmt = "csv"
+    else:
+        rows, stats = load_json_rows(args.file)
+        fmt = "overpass-json"
+    print(json.dumps({"file": str(args.file), "format": fmt, "rows": len(rows),
+                      "stats": dict(sorted(stats.items())),
+                      "attribution": ATTRIBUTION}, indent=2))
+    if args.commit:
+        if not rows:
+            raise SystemExit("nothing to commit")
+        import psycopg
+
+        with psycopg.connect(os.environ["DATABASE_ADMIN_URL"]) as db:
+            with db.cursor() as cursor:
+                if all(r["store_id"] for r in rows):
+                    cursor.executemany(
+                        "insert into public.stores(id,name,address,city,pincode,phone,hours,geog,source) "
+                        "values(%s,%s,%s,%s,%s,%s,%s::jsonb,"
+                        "extensions.st_setsrid(extensions.st_makepoint(%s,%s),4326),'osm') "
+                        "on conflict (id) do nothing",
+                        [(r["store_id"], r["name"], r["address"], r["city"], r["pincode"],
+                          r["phone"], json.dumps(r["hours"]), r["lng"], r["lat"]) for r in rows])
+                else:
+                    cursor.executemany(
+                        "insert into public.stores(name,address,city,pincode,phone,hours,geog,source) "
+                        "values(%s,%s,%s,%s,%s,%s::jsonb,"
+                        "extensions.st_setsrid(extensions.st_makepoint(%s,%s),4326),'osm')",
+                        [(r["name"], r["address"], r["city"], r["pincode"], r["phone"],
+                          json.dumps(r["hours"]), r["lng"], r["lat"]) for r in rows])
+        print(f"Committed {len(rows)} stores (source='osm', verified=false).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+````
+
+## `db/seed/import_reference_prices.py`
+
+````py
+# Owner: Anjali (P1 / reference price import and QA)
+"""Import Jan Aushadhi reference prices into ``reference_prices`` (P1-4).
+
+Input is P3's ``jan_aushadhi_map.csv`` (PIB drug list joined to an MRP
+price list; see ``services/api/data_prep/LICENSES.md`` — PIB terms are not
+explicit and the MRP source has no licence found, so this is for internal
+demo use; do not redistribute the raw inputs).
+
+Dry-run by default: prints a QA report (rows in/out, skips, and every
+salt_key whose mapped MRPs conflict) and inserts nothing. ``--commit``
+inserts via ``DATABASE_ADMIN_URL`` (offline operator command only).
+
+Dedupe rule: one row per (salt_key, drug_code) is kept, with the drug code
+and unit size preserved in ``source``. Collapsing to one row per salt_key
+would destroy information — 55 salt_keys have conflicting MRPs across
+packs/forms (``salt_key`` carries no form or pack size, and neither does
+``reference_prices``), e.g. pregabalin:75mg at 22.69 and 24.96 for the
+same 10's unit. Additive schema columns (form, unit_size) plus RPC use
+of ceilings are a §7.8 contract change, not a silent importer decision.
+"""
+
+import argparse
+import csv
+import json
+import os
+import sys
+from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+FIELDS = ("salt_key", "ceiling_price", "source", "as_of")
+
+
+def build_rows(rows, as_of):
+    """Transform jan-map rows. Returns (prepared, stats, conflicts)."""
+    stats, prepared, seen = Counter(), [], set()
+    stats["input_rows"] = len(rows)
+    valid_by_salt = defaultdict(list)
+    for row in rows:
+        if (row.get("status") or "").strip() != "mapped":
+            stats["skipped_unmatched"] += 1
+            continue
+        salt_key = (row.get("salt_key") or "").strip()
+        if not salt_key:
+            stats["skipped_missing_salt_key"] += 1
+            continue
+        try:
+            ceiling = Decimal((row.get("mrp") or "").strip())
+            if ceiling <= 0:
+                raise InvalidOperation
+        except InvalidOperation:
+            stats["skipped_missing_or_bad_mrp"] += 1
+            continue
+        drug_code = (row.get("drug_code") or "").strip()
+        dedupe_key = (salt_key, drug_code, str(ceiling))
+        if dedupe_key in seen:
+            stats["duplicate_drug_rows"] += 1
+            continue
+        seen.add(dedupe_key)
+        unit = (row.get("unit_size") or "").strip() or "unit not stated"
+        source = f"Jan Aushadhi PIB Drug Code {drug_code} (unit: {unit}); MRP price-list join"
+        prepared.append({"salt_key": salt_key, "ceiling_price": str(ceiling),
+                         "source": source, "as_of": as_of})
+        stats["kept"] += 1
+        valid_by_salt[salt_key].append(
+            {"drug_code": drug_code, "unit_size": unit, "mrp": str(ceiling)})
+    conflicts = [
+        {"salt_key": key, "entries": entries}
+        for key, entries in sorted(valid_by_salt.items())
+        if len({e["mrp"] for e in entries}) > 1
+    ]
+    stats["unique_salt_keys"] = len(valid_by_salt)
+    stats["salt_keys_multi_row"] = sum(1 for v in valid_by_salt.values() if len(v) > 1)
+    stats["salt_keys_conflicting_mrp"] = len(conflicts)
+    return prepared, stats, conflicts
+
+
+def coverage(reference_salts, catalog_salts):
+    """Overlap between reference-price salts and a prepared catalog slice."""
+    if not catalog_salts:
+        return {"catalog_salts": 0}
+    hit = reference_salts & catalog_salts
+    return {"catalog_salts": len(catalog_salts),
+            "catalog_salts_with_reference_price": len(hit),
+            "catalog_salts_without_reference_price": len(catalog_salts - hit),
+            "reference_salts_not_in_catalog": len(reference_salts - catalog_salts)}
+
+
+def load_catalog_salts(path):
+    """Salt_keys of a prepared catalog, recomputed from composition if absent."""
+    salts = set()
+    if not path.exists():
+        return salts
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            key = (row.get("salt_key") or "").strip()
+            if not key:
+                try:
+                    parts = sorted(
+                        f"{c['salt'].strip().lower()}:"
+                        f"{c['strength'].strip().lower().replace(' ', '')}"
+                        for c in json.loads(row.get("composition") or ""))
+                    key = "|".join(parts)
+                except (ValueError, TypeError, KeyError):
+                    continue
+            salts.add(key)
+    return salts
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv", type=Path, nargs="?", default=ROOT / "services/api/data_out/jan_aushadhi_map.csv")
+    parser.add_argument("--as-of", default="2025-12-31",
+                        help="Reference list date (PIB list is 'till 31.12.2025')")
+    parser.add_argument("--catalog", type=Path, default=ROOT / "db/seed/catalog_prepared.csv",
+                        help="Optional prepared slice for coverage stats")
+    parser.add_argument("--commit", action="store_true",
+                        help="Insert into reference_prices (needs DATABASE_ADMIN_URL)")
+    args = parser.parse_args()
+
+    with args.csv.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    prepared, stats, conflicts = build_rows(rows, args.as_of)
+    report = {
+        "input": str(args.csv), "as_of": args.as_of,
+        "stats": dict(sorted(stats.items())),
+        "coverage_vs_prepared_catalog": coverage(
+            {r["salt_key"] for r in prepared}, load_catalog_salts(args.catalog)),
+        "conflicting_mrp_salts": conflicts,
+        "note": "One row per (salt_key, drug_code); conflicting MRPs are preserved, "
+                "not collapsed. Ceilings are not yet read by any RPC.",
+    }
+    print(json.dumps(report, indent=2))
+    if conflicts:
+        print(f"WARNING: {len(conflicts)} salt_keys have conflicting MRPs "
+              "(see conflicts in report); no row was silently dropped.", file=sys.stderr)
+    if args.commit:
+        if not prepared:
+            print("Nothing to commit.", file=sys.stderr)
+            return 1
+        import psycopg
+
+        with psycopg.connect(os.environ["DATABASE_ADMIN_URL"]) as db:
+            with db.cursor() as cursor:
+                cursor.executemany(
+                    "insert into public.reference_prices(salt_key,ceiling_price,source,as_of) "
+                    "values(%s,%s,%s,%s)",
+                    [tuple(r[f] for f in FIELDS) for r in prepared])
+        print(f"Committed {len(prepared)} reference_prices rows.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+````
+
+## `db/seed/prepare_catalog.py`
+
+````py
+# Owner: Anjali (P1 / catalog preparation bridge)
+"""Bridge Vaidik's normalized catalog into P1's importer format (P1-3).
+
+Reads ``medicine_normalized.csv`` (dirtier, wider source produced by P3's
+data-prep pipeline) and writes an importer-ready CSV with exactly the columns
+``db/seed/import_catalog.py`` expects::
+
+    brand,generic_name,composition,strength,form,pack_size,manufacturer,
+    category,rx_required,mrp,schedule,barcode,is_jan_aushadhi
+
+This script never writes to the database. Review its QA report, then load
+with ``import_catalog.py --commit`` only when a database is available.
+
+Honesty rules (nothing is invented):
+
+* ``generic_name`` is derived deterministically from the composition salts.
+* ``category`` comes from the Jan Aushadhi ``group_name`` for mapped
+  salt_keys, otherwise the explicit placeholder ``Uncategorized``.
+* ``rx_required``: no dataset in this repo provides Rx status (every
+  salt_key is in ``rx_flags_needed.csv``). Supply a pharmacist-confirmed
+  ``--rx-map salt_key,rx_required,schedule`` CSV to override per salt_key.
+  Unknown salt_keys use ``--unknown-rx`` (default ``true``, the safe
+  direction for gating; ``exclude`` drops the row instead).
+* ``is_jan_aushadhi`` is set from the mapped Jan Aushadhi salt_keys; the
+  source column is always ``false`` upstream.
+
+Filtering mirrors the importer: discontinued rows, empty strength,
+``form == "other"``, non-positive/unparsable MRP, missing required metadata
+and duplicate ``(brand, strength, form, pack_size)`` keys are dropped and
+counted in the printed QA report. ``--limit`` (default 10000, 0 = all)
+evenly samples across salt_keys for a curated first slice; increase it
+only after search p95 has been measured on representative data.
+"""
+
+import argparse
+import csv
+import json
+import re
+import sys
+from collections import Counter
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+FIELDS = ["medicine_id", "brand", "generic_name", "composition", "strength", "form",
+          "pack_size", "manufacturer", "category", "rx_required", "mrp", "schedule",
+          "barcode", "is_jan_aushadhi"]
+
+
+def norm(value):
+    return re.sub(r"\s+", " ", (value or "").strip().lower())
+
+
+def load_jan_map(path):
+    """Return ({salt_key: group_name}, {mapped salt_key}) from a Jan map CSV."""
+    groups, salts = {}, set()
+    if not path:
+        return groups, salts
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            key = (row.get("salt_key") or "").strip()
+            if key and row.get("status") == "mapped":
+                salts.add(key)
+                if key not in groups and (row.get("group_name") or "").strip():
+                    groups[key] = row["group_name"].strip()
+    return groups, salts
+
+
+def load_rx_map(path):
+    """Return {salt_key: (rx_required_bool, schedule)}; blank flags are ignored."""
+    result = {}
+    if not path:
+        return result
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            key = (row.get("salt_key") or "").strip()
+            flag = (row.get("rx_required") or "").strip().lower()
+            if not key or flag not in ("true", "false"):
+                continue
+            result[key] = (flag == "true", (row.get("schedule") or "").strip() or None)
+    return result
+
+
+def sample_evenly(rows, limit):
+    """Deterministic spread sample: round-robin across salt_keys.
+
+    Salts are visited in evenly spaced (sorted) order and one row per salt
+    is taken per round, so a limited slice covers as many distinct salts
+    as possible instead of stride-picking through salt-sorted rows.
+    """
+    if not limit or limit >= len(rows):
+        return rows
+    groups = {}
+    for row in sorted(rows, key=lambda r: (r["_salt_key"], r["brand"], r["form"], r["pack_size"])):
+        groups.setdefault(row["_salt_key"], []).append(row)
+    salts = sorted(groups)
+    if len(salts) > limit:
+        step = len(salts) / limit
+        salts = [salts[int(i * step)] for i in range(limit)]
+    picked, depth = [], 0
+    while len(picked) < limit:
+        progressed = False
+        for salt in salts:
+            if depth < len(groups[salt]):
+                picked.append(groups[salt][depth])
+                progressed = True
+                if len(picked) == limit:
+                    break
+        if not progressed:
+            break
+        depth += 1
+    return picked
+
+
+def force_include(all_rows, selected, include_ids):
+    """Append rows whose medicine_id is in include_ids but not yet selected.
+
+    Used for demo offers (Step 4): their medicine_ids are deterministic
+    upstream UUIDs, so the curated slice sampler must not drop the
+    exact medicines the offers reference — otherwise batches would point
+    at medicines that were never loaded. Returns (rows, appended_count).
+    """
+    if not include_ids:
+        return selected, 0
+    selected_ids = {r["medicine_id"] for r in selected}
+    extras = [r for r in all_rows
+              if r["medicine_id"] in include_ids and r["medicine_id"] not in selected_ids]
+    return selected + extras, len(extras)
+
+
+def build_rows(rows, rx_map=None, jan_groups=None, jan_salts=None, unknown_rx="true"):
+    """Filter/transform source rows. Returns (prepared_rows, Counter stats)."""
+    rx_map = rx_map or {}
+    jan_groups = jan_groups or {}
+    jan_salts = jan_salts or set()
+    stats, prepared, seen = Counter(), [], set()
+    stats["input_rows"] = len(rows)
+    for row in rows:
+        if (row.get("is_discontinued") or "").strip().lower() == "true":
+            stats["discontinued"] += 1
+            continue
+        if (row.get("form") or "").strip().lower() == "other":
+            stats["form_other"] += 1
+            continue
+        if not (row.get("strength") or "").strip():
+            stats["missing_strength"] += 1
+            continue
+        try:
+            mrp = Decimal((row.get("mrp") or "").strip())
+            if mrp <= 0:
+                raise InvalidOperation
+        except InvalidOperation:
+            stats["bad_mrp"] += 1
+            continue
+        required = {k: (row.get(k) or "").strip()
+                    for k in ("brand", "pack_size", "manufacturer", "salt_key")}
+        try:
+            composition = json.loads(row.get("composition") or "")
+            salts = [c["salt"] for c in composition]
+        except (ValueError, TypeError, KeyError):
+            stats["bad_composition"] += 1
+            continue
+        if not salts or any(not v for v in required.values()):
+            stats["missing_metadata"] += 1
+            continue
+        key = (norm(required["brand"]), norm(row["strength"]), norm(row["form"]),
+               required["pack_size"])
+        if key in seen:
+            stats["duplicates"] += 1
+            continue
+        seen.add(key)
+        salt_key = required["salt_key"]
+        if salt_key in rx_map:
+            rx_required, schedule = rx_map[salt_key]
+            stats["rx_from_map"] += 1
+        elif unknown_rx == "exclude":
+            stats["rx_unknown_excluded"] += 1
+            continue
+        else:
+            rx_required, schedule = unknown_rx == "true", None
+            stats["rx_unknown_defaulted"] += 1
+        category = jan_groups.get(salt_key, "Uncategorized")
+        if category == "Uncategorized":
+            stats["category_uncategorized"] += 1
+        prepared.append({
+            "_salt_key": salt_key,
+            "medicine_id": (row.get("medicine_id") or "").strip(),
+            "brand": required["brand"],
+            "generic_name": " + ".join(s.strip() for s in salts),
+            "composition": row["composition"],
+            "strength": row["strength"].strip(),
+            "form": row["form"].strip(),
+            "pack_size": required["pack_size"],
+            "manufacturer": required["manufacturer"],
+            "category": category,
+            "rx_required": "true" if rx_required else "false",
+            "mrp": (row.get("mrp") or "").strip(),
+            "schedule": schedule or "",
+            "barcode": "",
+            "is_jan_aushadhi": "true" if salt_key in jan_salts else "false",
+        })
+    return prepared, stats
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path,
+                        default=ROOT / "services/api/data_out/medicine_normalized.csv")
+    parser.add_argument("--jan-map", type=Path,
+                        default=ROOT / "services/api/data_out/jan_aushadhi_map.csv")
+    parser.add_argument("--rx-map", type=Path, default=None,
+                        help="Pharmacist-confirmed salt_key,rx_required,schedule CSV")
+    parser.add_argument("--out", type=Path, default=ROOT / "db/seed/catalog_prepared.csv")
+    parser.add_argument("--limit", type=int, default=10000,
+                        help="Curated slice size; 0 = all clean rows")
+    parser.add_argument("--unknown-rx", choices=("true", "false", "exclude"), default="true",
+                        help="Flag for salt_keys absent from --rx-map (default: true)")
+    parser.add_argument("--include-medicines", type=Path, default=None,
+                        help="CSV with a medicine_id column (e.g. demo offers); "
+                             "those clean rows are force-included in the slice")
+    args = parser.parse_args()
+
+    with args.input.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    jan_groups, jan_salts = load_jan_map(args.jan_map)
+    rx_map = load_rx_map(args.rx_map)
+    prepared, stats = build_rows(rows, rx_map, jan_groups, jan_salts, args.unknown_rx)
+    prepared_all, prepared = prepared, sample_evenly(prepared, args.limit)
+    include_ids = set()
+    if args.include_medicines:
+        with args.include_medicines.open(newline="") as handle:
+            include_ids = {(r.get("medicine_id") or "").strip()
+                           for r in csv.DictReader(handle)} - {""}
+    prepared, forced_included = force_include(prepared_all, prepared, include_ids)
+    output_salt_keys = len({row["_salt_key"] for row in prepared})
+    for row in prepared:
+        del row["_salt_key"]
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with args.out.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(prepared)
+    report = {
+        "source": str(args.input), "out": str(args.out),
+        "output_rows": len(prepared), "limit": args.limit or "all",
+        "filters": dict(sorted(stats.items())),
+        "output_salt_keys": output_salt_keys,
+        "jan_aushadhi_rows": sum(1 for r in prepared if r["is_jan_aushadhi"] == "true"),
+        "uncategorized_rows": sum(1 for r in prepared if r["category"] == "Uncategorized"),
+        "rx_map_salt_keys": len(rx_map), "unknown_rx_policy": args.unknown_rx,
+        "include_medicine_ids": len(include_ids), "forced_included_rows": forced_included,
+        "note": "Dry-run file only; load via import_catalog.py --commit. "
+                "Rx flags for unknown salt_keys are NOT sourced data.",
+    }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+````
+
+## `db/seed/prepare_rx_worklist.py`
+
+````py
+# Owner: Anjali (P1 / Rx flag worklist)
+"""Build the pharmacist Rx-flag worklist for the prepared catalog slice (P1-3).
+
+No dataset in this repo provides prescription status: every salt_key in
+``medicine_normalized.csv`` is listed in ``rx_flags_needed.csv`` with empty
+flags. Guessing ``rx_required`` would be inventing clinical data, so this
+script emits one fillable row per salt_key *in the Step 1 prepared slice*
+(``db/seed/catalog_prepared.csv``), with an example brand/strength/form from
+the slice to help the pharmacist identify each salt.
+
+Fill ``rx_required`` (``true``/``false``) and optionally ``schedule``, then:
+
+1. Validate:  ``prepare_rx_worklist.py --validate db/seed/rx_worklist.csv``
+2. Rebuild:   ``prepare_catalog.py --rx-map db/seed/rx_worklist.csv``
+   (blank rows are ignored by the loader and fall back to --unknown-rx.)
+
+Re-running generation preserves flags already filled in the existing
+worklist file, so pharmacist work is never wiped by a rerun.
+"""
+
+import argparse
+import csv
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+FIELDS = ["salt_key", "example_brand", "example_strength", "example_form",
+          "rx_required", "schedule", "reason"]
+DEFAULT_REASON = "no dataset provides Rx status; P1 must set rx_required/schedule"
+
+
+def derive_salt_key(row):
+    """salt_key column if present, else recompute exactly as the importer does.
+
+    prepare_catalog.py output deliberately omits salt_key (the importer
+    recomputes it from composition), so mirror import_catalog.py here:
+    sorted ``salt:strength`` pairs, whitespace removed, joined by ``|``.
+    """
+    key = (row.get("salt_key") or "").strip()
+    if key:
+        return key
+    try:
+        composition = json.loads(row.get("composition") or "")
+        parts = sorted(
+            f"{re.sub(r'\\s+', ' ', c['salt'].strip().lower())}:"
+            f"{re.sub(r'\\s+', ' ', c['strength'].strip().lower()).replace(' ', '')}"
+            for c in composition)
+    except (ValueError, TypeError, KeyError):
+        return ""
+    return "|".join(parts)
+
+
+def load_reasons(path):
+    """Return {salt_key: reason} from rx_flags_needed.csv ({} if absent)."""
+    reasons = {}
+    if path and path.exists():
+        with path.open(newline="") as handle:
+            for row in csv.DictReader(handle):
+                key = (row.get("salt_key") or "").strip()
+                if key:
+                    reasons[key] = (row.get("reason") or "").strip() or DEFAULT_REASON
+    return reasons
+
+
+def load_filled(path):
+    """Return {salt_key: (rx_bool, schedule)} for valid filled rows only."""
+    filled = {}
+    if path and path.exists():
+        with path.open(newline="") as handle:
+            for row in csv.DictReader(handle):
+                key = (row.get("salt_key") or "").strip()
+                flag = (row.get("rx_required") or "").strip().lower()
+                if key and flag in ("true", "false"):
+                    filled[key] = (flag == "true",
+                                   (row.get("schedule") or "").strip() or None)
+    return filled
+
+
+def build_worklist(catalog_rows, reasons=None, preserved=None):
+    """One sorted, unique row per salt_key in the prepared slice."""
+    reasons = reasons or {}
+    preserved = preserved or {}
+    stats, by_salt = Counter(), {}
+    for row in catalog_rows:
+        key = derive_salt_key(row)
+        if not key:
+            stats["catalog_rows_without_salt_key"] += 1
+            continue
+        by_salt.setdefault(key, row)
+    worklist = []
+    for key in sorted(by_salt):
+        example = by_salt[key]
+        rx_required, schedule = "", ""
+        if key in preserved:
+            flag, sched = preserved[key]
+            rx_required, schedule = ("true" if flag else "false"), sched or ""
+            stats["preserved_filled"] += 1
+        worklist.append({
+            "salt_key": key,
+            "example_brand": (example.get("brand") or "").strip(),
+            "example_strength": (example.get("strength") or "").strip(),
+            "example_form": (example.get("form") or "").strip(),
+            "rx_required": rx_required,
+            "schedule": schedule,
+            "reason": reasons.get(key, DEFAULT_REASON),
+        })
+    stats["salts"] = len(worklist)
+    stats["pending"] = len(worklist) - stats["preserved_filled"]
+    return worklist, stats
+
+
+def validate_map(path, allowed_salts=None):
+    """Strict report for a filled (or partly filled) rx-map/worklist CSV."""
+    report = {"file": str(path), "rows": 0, "filled": 0, "blank": 0,
+              "invalid": [], "duplicates": [], "extra_salts": 0}
+    seen = set()
+    with path.open(newline="") as handle:
+        for line, row in enumerate(csv.DictReader(handle), 2):
+            report["rows"] += 1
+            key = (row.get("salt_key") or "").strip()
+            flag = (row.get("rx_required") or "").strip().lower()
+            if not key:
+                report["invalid"].append({"line": line, "error": "missing salt_key"})
+                continue
+            if key in seen:
+                report["duplicates"].append(key)
+            seen.add(key)
+            if allowed_salts is not None and key not in allowed_salts:
+                report["extra_salts"] += 1
+            if flag == "":
+                report["blank"] += 1
+            elif flag in ("true", "false"):
+                report["filled"] += 1
+            else:
+                report["invalid"].append(
+                    {"line": line, "salt_key": key,
+                     "error": f"rx_required must be true/false/blank, got {flag!r}"})
+    report["valid_format"] = not report["invalid"] and not report["duplicates"]
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", type=Path,
+                        default=ROOT / "db/seed/catalog_prepared.csv",
+                        help="Prepared slice from prepare_catalog.py")
+    parser.add_argument("--rx-needed", type=Path,
+                        default=ROOT / "services/api/data_out/rx_flags_needed.csv")
+    parser.add_argument("--out", type=Path, default=ROOT / "db/seed/rx_worklist.csv")
+    parser.add_argument("--validate", type=Path, default=None,
+                        help="Validate this rx-map/worklist CSV and exit")
+    args = parser.parse_args()
+
+    if not args.catalog.exists():
+        print(json.dumps({"error": f"catalog not found: {args.catalog}",
+                          "hint": "run db/seed/prepare_catalog.py first"}), file=sys.stderr)
+        return 2
+    with args.catalog.open(newline="") as handle:
+        catalog_rows = list(csv.DictReader(handle))
+    allowed_salts = {derive_salt_key(r) for r in catalog_rows} - {""}
+
+    if args.validate:
+        report = validate_map(args.validate, allowed_salts)
+        print(json.dumps(report, indent=2))
+        return 0 if report["valid_format"] else 1
+
+    preserved = load_filled(args.out)  # never wipe pharmacist-filled flags
+    worklist, stats = build_worklist(catalog_rows, load_reasons(args.rx_needed), preserved)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with args.out.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(worklist)
+    print(json.dumps({
+        "out": str(args.out), "catalog": str(args.catalog),
+        "stats": dict(sorted(stats.items())),
+        "next": "fill rx_required/schedule, validate with --validate, "
+                "then rebuild via prepare_catalog.py --rx-map " + str(args.out),
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 ````
 
@@ -4129,6 +5126,511 @@ def test_rx_invoice_requires_pharmacist_reference():
         with pytest.raises(psycopg.errors.RaiseException, match="prescription"):
             db.execute("select public.create_invoice(%s,%s::jsonb,'cash')",
                        (SID, json.dumps([{"medicine_id": "10000000-0000-4000-8000-000000000003", "qty": 1}])))
+
+````
+
+## `db/tests/test_import_catalog.py`
+
+````py
+# Owner: Anjali (P1 / catalog importer tests)
+"""Dry-run subprocess tests for db/seed/import_catalog.py; no database."""
+import csv
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "db/seed/import_catalog.py"
+FIELDS = ["brand", "generic_name", "composition", "strength", "form", "pack_size",
+          "manufacturer", "category", "rx_required", "mrp"]
+
+
+def write_catalog(path, rows, extra_field=False):
+    fields = (["medicine_id"] + FIELDS) if extra_field else FIELDS
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def base_row(**over):
+    row = {"brand": "azithral 500 tablet", "generic_name": "azithromycin",
+           "composition": json.dumps([{"salt": "azithromycin", "strength": "500 mg"}]),
+           "strength": "500 mg", "form": "tablet", "pack_size": "strip of 5 tablets",
+           "manufacturer": "alembic", "category": "antibiotics",
+           "rx_required": "true", "mrp": "132.36"}
+    return {**row, **over}
+
+
+def run_dry(path):
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), str(path), "--source", "test", "--licence", "test"],
+        capture_output=True, text=True, check=False)
+    return result, json.loads(result.stdout)
+
+
+def test_valid_medicine_ids_accepted(tmp_path):
+    path = write_catalog(tmp_path / "c.csv", [
+        base_row(medicine_id="00000000-0000-4000-8000-000000000001")], extra_field=True)
+    result, report = run_dry(path)
+    assert result.returncode == 0 and report["valid"] == 1 and report["errors"] == []
+
+
+def test_bad_and_duplicate_medicine_ids_are_row_errors(tmp_path):
+    path = write_catalog(tmp_path / "c.csv", [
+        base_row(medicine_id="not-a-uuid"),
+        base_row(brand="x 500 tablet", medicine_id="00000000-0000-4000-8000-000000000001"),
+        base_row(brand="y 500 tablet", medicine_id="00000000-0000-4000-8000-000000000001"),
+    ], extra_field=True)
+    result, report = run_dry(path)
+    assert result.returncode == 1 and report["valid"] == 1
+    assert len(report["errors"]) == 2
+
+
+def test_file_without_medicine_id_column_unchanged(tmp_path):
+    path = write_catalog(tmp_path / "c.csv", [base_row()])
+    result, report = run_dry(path)
+    assert result.returncode == 0 and report["valid"] == 1 and report["errors"] == []
+
+````
+
+## `db/tests/test_import_demo_offers.py`
+
+````py
+# Owner: Anjali (P1 / demo offers loader tests)
+"""Unit tests for db/seed/import_demo_offers.py; no database required."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "seed"))
+from import_demo_offers import build_batches  # noqa: E402
+
+STORE = "00000000-0000-4000-8000-0000000000aa"
+MED = "00000000-0000-4000-8000-0000000000bb"
+
+
+def offer(**over):
+    base = {"source": "demo", "store_id": STORE, "medicine_id": MED,
+            "price": "14.00", "mrp": "20.00", "qty": "20", "availability": "in_stock"}
+    return {**base, **over}
+
+
+def test_builds_batch_with_derived_purchase_price_and_stable_id():
+    batches, stats = build_batches([offer()], {STORE}, {MED}, expiry="2027-01-01")
+    (batch,) = batches
+    assert batch["batch_no"] == "DEMO-0001"
+    assert batch["purchase_price"] == "11.20" and batch["selling_price"] == "14.00"
+    assert batch["expiry_date"] == "2027-01-01" and batch["_qty"] == 20
+    again, _ = build_batches([offer()], {STORE}, {MED}, expiry="2027-01-01")
+    assert again[0]["id"] == batch["id"]  # deterministic across runs
+    assert stats["batches"] == 1
+
+
+def test_skips_unknown_refs_invalid_and_duplicates():
+    batches, stats = build_batches([
+        offer(),
+        offer(store_id="00000000-0000-4000-8000-0000000000cc"),      # unknown store
+        offer(medicine_id="00000000-0000-4000-8000-0000000000dd"),   # not in catalog
+        offer(price="25.00"),                                         # price > mrp
+        offer(),                                                      # duplicate pair
+        offer(source="osm", medicine_id=MED),                         # non-demo
+    ], {STORE}, {MED}, expiry="2027-01-01")
+    assert len(batches) == 1
+    assert stats["skipped_unknown_store"] == 1
+    assert stats["skipped_medicine_not_in_catalog"] == 1
+    assert stats["skipped_invalid_qty_or_price"] == 1
+    assert stats["skipped_duplicate_store_medicine"] == 1
+    assert stats["skipped_non_demo_source"] == 1
+
+
+def test_zero_qty_is_out_of_stock_not_invalid():
+    batches, stats = build_batches([offer(qty="0", availability="out_of_stock")],
+                                   {STORE}, {MED}, expiry="2027-01-01")
+    assert batches == [] and stats["skipped_out_of_stock"] == 1
+    assert stats["skipped_invalid_qty_or_price"] == 0
+
+
+def test_availability_mismatch_counted_qty_remains_truth():
+    _, stats = build_batches([offer(qty="10", availability="low")],
+                             {STORE}, {MED}, expiry="2027-01-01")
+    assert stats["availability_column_mismatch"] == 1
+
+````
+
+## `db/tests/test_import_osm.py`
+
+````py
+# Owner: Anjali (P1 / OSM store import tests)
+"""Unit tests for db/seed/import_osm.py loaders; no database required."""
+import csv
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "seed"))
+from import_osm import load_csv_rows, load_json_rows  # noqa: E402
+
+FIELDS = ["store_id", "name", "amenity", "address", "city", "pincode", "phone",
+          "hours", "lat", "lng", "source", "verified"]
+
+
+def write_csv(path, rows):
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def csv_row(**over):
+    base = {"store_id": "00000000-0000-4000-8000-000000000001", "name": "shakun medical store",
+            "amenity": "pharmacy", "address": "", "city": "lucknow", "pincode": "226001",
+            "phone": "", "hours": "", "lat": "26.87", "lng": "80.95",
+            "source": "osm", "verified": "false"}
+    return {**base, **over}
+
+
+def test_csv_defaults_pharmacies_only_and_forces_unverified(tmp_path):
+    path = write_csv(tmp_path / "stores.csv", [
+        csv_row(), csv_row(store_id="00000000-0000-4000-8000-000000000002",
+                           amenity="hospital", verified="true"),
+        csv_row(store_id="bad-id"), csv_row(name="", lat="26.8"),
+        csv_row(store_id="00000000-0000-4000-8000-000000000003", lat="999")])
+    rows, stats = load_csv_rows(path)
+    assert len(rows) == 1 and rows[0]["address"] == "lucknow"  # city fallback
+    assert stats["skipped_amenity_hospital"] == 1
+    assert stats["skipped_invalid_store_id"] == 1
+    assert stats["skipped_incomplete_or_invalid_coordinates"] == 2
+    with_hospitals, _ = load_csv_rows(path, include_hospitals=True)
+    assert len(with_hospitals) == 2  # verified=true row kept, inserted as false
+
+
+def test_json_loader_unchanged(tmp_path):
+    path = tmp_path / "overpass.json"
+    path.write_text(json.dumps({"elements": [
+        {"tags": {"amenity": "pharmacy", "name": "A Pharmacy", "phone": "123"},
+         "lat": 26.8, "lon": 80.9},
+        {"tags": {"amenity": "cafe", "name": "Cafe"}, "lat": 26.8, "lon": 80.9},
+    ]}))
+    rows, stats = load_json_rows(path)
+    assert len(rows) == 1 and rows[0]["phone"] == "123" and rows[0]["store_id"] is None
+    assert stats["skipped_non_pharmacy_or_incomplete"] == 1
+
+````
+
+## `db/tests/test_import_reference_prices.py`
+
+````py
+# Owner: Anjali (P1 / reference price import tests)
+"""Unit tests for db/seed/import_reference_prices.py; no database required."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "seed"))
+from import_reference_prices import build_rows, coverage  # noqa: E402
+
+
+def row(**over):
+    base = {"drug_code": "3", "salt_key": "pregabalin:75mg", "mrp": "22.69",
+            "unit_size": "10's", "status": "mapped"}
+    return {**base, **over}
+
+
+def test_filters_unmatched_and_bad_mrp():
+    prepared, stats, _ = build_rows([
+        row(), row(drug_code="9", status="unmatched"),
+        row(drug_code="10", mrp=""), row(drug_code="11", mrp="0.00"),
+        row(drug_code="12", salt_key=""), row(drug_code="13", mrp="abc"),
+    ], as_of="2025-12-31")
+    assert len(prepared) == 1
+    assert stats["skipped_unmatched"] == 1
+    assert stats["skipped_missing_or_bad_mrp"] == 3
+    assert stats["skipped_missing_salt_key"] == 1
+
+
+def test_conflicting_mrp_preserved_and_reported():
+    prepared, stats, conflicts = build_rows([
+        row(), row(drug_code="599", mrp="24.96"),
+    ], as_of="2025-12-31")
+    assert len(prepared) == 2  # neither row silently dropped
+    assert stats["salt_keys_conflicting_mrp"] == 1
+    assert conflicts[0]["salt_key"] == "pregabalin:75mg"
+    assert {e["mrp"] for e in conflicts[0]["entries"]} == {"22.69", "24.96"}
+    assert "Drug Code 599" in prepared[1]["source"]
+
+
+def test_exact_duplicate_drug_row_deduped():
+    prepared, stats, _ = build_rows([row(), row(), row(drug_code="599")], as_of="2025-12-31")
+    assert len(prepared) == 2 and stats["duplicate_drug_rows"] == 1
+
+
+def test_source_and_as_of_fields():
+    prepared, _, _ = build_rows([row(unit_size=" 10's ")], as_of="2025-12-31")
+    (item,) = prepared
+    assert item["ceiling_price"] == "22.69" and item["as_of"] == "2025-12-31"
+    assert "Drug Code 3" in item["source"] and "unit: 10's" in item["source"]
+
+
+def test_coverage_counts():
+    result = coverage({"a:1mg", "b:2mg", "z:9mg"}, {"a:1mg", "c:3mg"})
+    assert result == {"catalog_salts": 2, "catalog_salts_with_reference_price": 1,
+                      "catalog_salts_without_reference_price": 1,
+                      "reference_salts_not_in_catalog": 2}
+
+````
+
+## `db/tests/test_perf_rpcs.py`
+
+````py
+# Owner: Anjali (P1 / RPC performance harness tests)
+"""Unit tests for scripts/perf_rpcs.py pure helpers; no database required."""
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from perf_rpcs import operations, percentile, seq_scan_relations, summarize  # noqa: E402
+
+
+def test_percentile_nearest_rank():
+    values = list(range(1, 101))
+    assert percentile(values, 50) == 50
+    assert percentile(values, 95) == 95
+    assert percentile(values, 100) == 100
+    assert percentile([7], 95) == 7
+    with pytest.raises(ValueError):
+        percentile([], 95)
+
+
+def test_summarize_pass_fail_against_target():
+    fast = summarize("search_medicines_empty_q", [10.0] * 20, 500.0)
+    slow = summarize("search_medicines_empty_q", [600.0] * 20, 500.0)
+    assert fast["pass"] is True and fast["p95_ms"] == 10.0
+    assert slow["pass"] is False and slow["p95_ms"] == 600.0
+
+
+def test_seq_scan_relations_walks_plan_tree():
+    plan = {"Node Type": "Limit", "Plans": [
+        {"Node Type": "Seq Scan", "Relation Name": "medicines"},
+        {"Node Type": "Nested Loop", "Plans": [
+            {"Node Type": "Index Scan", "Relation Name": "stores"}]}]}
+    assert seq_scan_relations(plan) == ["medicines"]
+
+
+def test_operations_cover_all_eight_public_rpcs():
+    names = {name for name, _, _ in operations("00000000-0000-0000-0000-000000000001")}
+    assert names == {"nearby_stores", "search_medicines_empty_q",
+                     "search_medicines_text", "medicine_store_prices",
+                     "generic_alternatives", "basket_candidates",
+                     "deals_near", "categories"}
+
+````
+
+## `db/tests/test_prepare_catalog.py`
+
+````py
+# Owner: Anjali (P1 / catalog preparation tests)
+"""Unit tests for db/seed/prepare_catalog.py; no database required."""
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "seed"))
+from prepare_catalog import build_rows, force_include, sample_evenly  # noqa: E402
+
+
+def row(**over):
+    base = {
+        "medicine_id": "00000000-0000-4000-8000-000000000001",
+        "brand": "azithral 500 tablet",
+        "composition": json.dumps([{"salt": "azithromycin", "strength": "500 mg"}]),
+        "salt_key": "azithromycin:500mg",
+        "strength": "500 mg", "form": "tablet",
+        "pack_size": "strip of 5 tablets", "manufacturer": "alembic",
+        "mrp": "132.36", "is_discontinued": "false",
+    }
+    return {**base, **over}
+
+
+def test_filters_discontinued_other_and_missing_strength():
+    prepared, stats = build_rows([
+        row(), row(is_discontinued="true"), row(brand="x", form="other"),
+        row(brand="y", strength=""), row(brand="z", mrp="0"),
+    ])
+    assert len(prepared) == 1
+    assert stats["discontinued"] == stats["form_other"] == 1
+    assert stats["missing_strength"] == stats["bad_mrp"] == 1
+
+
+def test_generic_category_jan_and_rx_defaults():
+    prepared, stats = build_rows(
+        [row()], jan_groups={"azithromycin:500mg": "antibiotics"},
+        jan_salts={"azithromycin:500mg"})
+    (item,) = prepared
+    assert item["medicine_id"] == "00000000-0000-4000-8000-000000000001"
+    assert item["generic_name"] == "azithromycin"
+    assert item["category"] == "antibiotics"
+    assert item["is_jan_aushadhi"] == "true"
+    assert item["rx_required"] == "true"  # safe default for unknown Rx
+    assert stats["rx_unknown_defaulted"] == 1
+
+
+def test_rx_map_overrides_and_exclude_drops_unknown():
+    override, _ = build_rows([row()], rx_map={"azithromycin:500mg": (False, None)})
+    assert override[0]["rx_required"] == "false"
+    dropped, stats = build_rows([row()], unknown_rx="exclude")
+    assert dropped == [] and stats["rx_unknown_excluded"] == 1
+
+
+def test_duplicate_key_dropped():
+    prepared, stats = build_rows([row(), row()])
+    assert len(prepared) == 1 and stats["duplicates"] == 1
+
+
+def test_uncategorized_when_no_jan_group():
+    prepared, _ = build_rows([row()])
+    assert prepared[0]["category"] == "Uncategorized"
+
+
+def test_force_include_appends_only_missing_offer_medicines():
+    selected, _ = build_rows([row()])
+    other, _ = build_rows([row(medicine_id="00000000-0000-4000-8000-000000000002",
+                              brand="other 500 tablet")])
+    merged, appended = force_include(
+        selected + other, selected,
+        {"00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"})
+    assert appended == 1 and len(merged) == 2
+    merged, appended = force_include(selected + other, selected, set())
+    assert appended == 0 and len(merged) == 1
+
+
+def test_sample_evenly_is_deterministic_and_spreads_salts():
+    rows = [{"_salt_key": f"s{i % 5}", "brand": f"b{i}", "form": "tablet",
+             "pack_size": "p"} for i in range(100)]
+    picked = sample_evenly(rows, 10)
+    assert picked == sample_evenly(rows, 10)
+    assert len({r["brand"] for r in picked}) == 10
+
+````
+
+## `db/tests/test_prepare_rx_worklist.py`
+
+````py
+# Owner: Anjali (P1 / Rx flag worklist tests)
+"""Unit tests for db/seed/prepare_rx_worklist.py; no database required."""
+import csv
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "seed"))
+from prepare_rx_worklist import build_worklist, derive_salt_key, validate_map  # noqa: E402
+
+
+def catalog_row(brand="azithral 500 tablet", composition=None, **over):
+    base = {
+        "brand": brand,
+        "composition": json.dumps(composition or [{"salt": "azithromycin", "strength": "500 mg"}]),
+        "strength": "500 mg", "form": "tablet",
+    }
+    return {**base, **over}
+
+
+def test_derive_salt_key_matches_importer_algorithm():
+    assert derive_salt_key(catalog_row()) == "azithromycin:500mg"
+    multi = catalog_row(composition=[
+        {"salt": "Clavulanic Acid", "strength": "125 mg"},
+        {"salt": "amoxycillin", "strength": "500 mg"}])
+    assert derive_salt_key(multi) == "amoxycillin:500mg|clavulanic acid:125mg"
+    assert derive_salt_key({"salt_key": "x:1mg", "composition": "bad"}) == "x:1mg"
+    assert derive_salt_key({"composition": "not json"}) == ""
+
+
+def test_worklist_unique_sorted_with_examples_and_reason():
+    rows = [catalog_row(), catalog_row(brand="other brand"),  # same salt_key
+            catalog_row(brand="paracetamol 650", composition=[
+                {"salt": "paracetamol", "strength": "650 mg"}], strength="650 mg")]
+    worklist, stats = build_worklist(rows, reasons={"paracetamol:650mg": "pharmacist to confirm"})
+    assert [r["salt_key"] for r in worklist] == ["azithromycin:500mg", "paracetamol:650mg"]
+    assert worklist[0]["example_brand"] == "azithral 500 tablet"
+    assert worklist[0]["rx_required"] == "" and stats["pending"] == 2
+    assert worklist[1]["reason"] == "pharmacist to confirm"
+
+
+def test_preserved_flags_survive_regeneration():
+    preserved = {"azithromycin:500mg": (False, None)}
+    worklist, stats = build_worklist([catalog_row()], preserved=preserved)
+    assert worklist[0]["rx_required"] == "false"
+    assert stats["preserved_filled"] == 1 and stats["pending"] == 0
+
+
+def test_validate_detects_invalid_and_duplicate_but_not_blank(tmp_path):
+    path = tmp_path / "rx.csv"
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["salt_key", "rx_required", "schedule"])
+        writer.writeheader()
+        writer.writerow({"salt_key": "a:1mg", "rx_required": "false", "schedule": ""})
+        writer.writerow({"salt_key": "b:2mg", "rx_required": "", "schedule": ""})
+        writer.writerow({"salt_key": "a:1mg", "rx_required": "maybe", "schedule": ""})
+    report = validate_map(path, allowed_salts={"a:1mg", "b:2mg"})
+    assert report["rows"] == 3 and report["filled"] == 1 and report["blank"] == 1
+    assert report["duplicates"] == ["a:1mg"]
+    assert report["invalid"] and report["valid_format"] is False
+
+````
+
+## `db/tests/test_realtime_contract.py`
+
+````py
+# Owner: Anjali (P1 / realtime broadcast contract)
+"""Pin the public broadcast contract without a database (P1-7).
+
+The ledger emits ``realtime.send`` invalidations on topic ``availability``;
+the customer app subscribes to the same topic/events and refetches via
+public RPCs. Payloads must carry IDs/timestamps only — never exact stock
+quantities, prices, licence/GSTIN, or other private columns. If either
+side changes the contract, this test fails until all owners re-agree.
+"""
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SEND_RE = re.compile(
+    r"jsonb_build_object\((?P<payload>.*?)\)\s*,\s*'(?P<event>\w+)'\s*,\s*'(?P<topic>\w+)'",
+    re.DOTALL)
+ALLOWED_KEYS = {"store_id", "medicine_id", "updated_at"}
+FORBIDDEN = {"qty", "quantity", "price", "selling_price", "purchase_price",
+             "licence_no", "gstin", "owner_id", "phone"}
+
+
+def emitted_broadcasts():
+    broadcasts = []
+    for path in sorted((ROOT / "db/migrations/ledger").glob("*.sql")):
+        for match in SEND_RE.finditer(path.read_text()):
+            keys = set(re.findall(r"'(\w+)'\s*,", match.group("payload")))
+            broadcasts.append({"file": path.name, "event": match.group("event"),
+                               "topic": match.group("topic"), "keys": keys})
+    return broadcasts
+
+
+def test_ledger_broadcasts_only_ids_and_timestamps():
+    broadcasts = emitted_broadcasts()
+    assert broadcasts, "expected ledger realtime.send broadcasts"
+    for broadcast in broadcasts:
+        assert broadcast["topic"] == "availability"
+        assert broadcast["keys"] <= ALLOWED_KEYS, broadcast
+        assert not broadcast["keys"] & FORBIDDEN, broadcast
+    assert {b["event"] for b in broadcasts} == {"stock_changed", "deals_changed"}
+
+
+def test_customer_subscribes_to_the_same_contract():
+    page = (ROOT / "apps/customer/app/page.tsx").read_text()
+    assert '.channel("availability")' in page
+    for event in ("stock_changed", "deals_changed"):
+        assert f'{{ event: "{event}" }}' in page
 
 ````
 
@@ -4614,6 +6116,59 @@ workers are safe because state is rechecked after the store lock.
 Scoped login roles inherit these group roles. SQL SECURITY DEFINER functions
 use an empty search_path and schema-qualified objects. Anonymous table access
 and default PUBLIC function execution are revoked.
+
+## RPC performance audit (P1-6, pre-measurement)
+
+Indexes present: `medicines` GIN `search_tsv`, GIN trigram `brand`,
+`(salt_key, form)`; `stores` GIST `geog` + owner; `store_stock` PK
+`(store_id, medicine_id)`; `batches` unique `(store_id, medicine_id, …)`
+(left-prefix serves store+medicine lookups); `stock_movements(batch_id)`.
+`scripts/perf_rpcs.py` measures all eight public RPCs (p50/p95 vs the
+500 ms target, plus `EXPLAIN` seq-scan report) once the Step 1/4 data is
+loaded — seed-only numbers are not evidence. Static hot spots to confirm
+by measurement before any rewrite:
+
+- `search_medicines`: OR across tsvector/ILIKE/trigram/barcode/category
+  predicates defeats single-index scans, and the lateral
+  `medicine_store_prices()` runs per matching medicine before `LIMIT`.
+  Candidate fix if measured hot: materialise the limited id page first,
+  then compute prices only for that page (additive, output unchanged).
+- `effective_price()` (ledger, per batch): joins `deals` by
+  `(store_id, medicine_id|category)` with no `deals` index; deals are
+  few per store at pilot scale. Candidate: `deals(store_id, medicine_id)`.
+- `batch_qty()` is a correlated sum over movements (indexed by batch);
+  `medicine_store_prices` may evaluate it twice per batch and
+  `refresh_stock` three times (write path, Vinayak's domain).
+
+## Pharmacist trust badges (P1-10)
+
+Controlled vocabulary, displayed verbatim by the customer UI
+(`badges.join(" · ")`, plus a `DEMO` suffix for `source='demo'`):
+
+| Badge               | Rule                                                                                                                                                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Demo store`        | Synthetic data only; seeded demo stores carry it. Never a trust claim.                                                                                                                                                                              |
+| `Verified pharmacy` | Only together with `verified=true`, set by an admin after checking the licence collected in `store_private` and a named `pharmacist_name`. OSM/demo stores have no `store_private` row and cannot be verified until pilot verification creates one. |
+
+Enforcement: `20260101000700_store_trust.sql` CHECKs (badge vocabulary,
+demo ⇒ never verified, verified ⇒ pharmacist named). Shop owners cannot
+set `verified`/`badges` at all — `onboard_store` does not accept them and
+`admin_all` is the only broad write policy. Remaining admin process
+(licence check before flipping `verified`) is documented here, not
+expressible as a CHECK across tables.
+
+## Reference prices (P1-4) — known contract gap
+
+`db/seed/import_reference_prices.py` loads one `reference_prices` row per
+`(salt_key, Jan Aushadhi drug_code)` with provenance in `source`. 55
+salt_keys have conflicting MRPs across packs/forms (e.g. pregabalin:75mg
+10's at both 22.69 and 24.96; tramadol:50mg as a 1 ml injection and as
+10's tablets). Neither `salt_key` nor `reference_prices` carries form or
+pack/unit size, so collapsing to one ceiling per salt would destroy
+information. Until a `contract-change` (additive `form`/`unit_size`
+columns, then ceiling semantics in `generic_alternatives`) is agreed with
+Rohan/Vaidik, `savings_pct` stays MRP-based and no RPC reads ceilings.
+The importer reports every conflict instead of dropping rows silently.
 
 ## Starter scope and release gates
 
@@ -16361,6 +17916,144 @@ if lock.exists():
 
 ````
 
+## `scripts/perf_rpcs.py`
+
+````py
+# Owner: Anjali (P1 / RPC performance measurement)
+"""Measure public RPC latency against a loaded database (P1-6).
+
+Runs each public RPC ``--runs`` times, reports p50/p95/max against the
+PRD target (search RPC p95 < 500 ms), and captures one
+``EXPLAIN (ANALYZE, BUFFERS)`` per RPC including any sequential scans so
+hot spots are visible in the same report. Read-only: only SELECTs.
+
+Needs a representative database (Step 1 slice + Step 4 stores/offers
+loaded); numbers on the 3-medicine dev seed are not evidence.
+
+    DATABASE_URL='postgresql://sasta_reader:…@127.0.0.1:54322/postgres' \
+      .venv/bin/python scripts/perf_rpcs.py --runs 20
+
+Exit codes: 0 = all p95 under target, 1 = target missed, 2 = setup error.
+"""
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LUCKNOW = {"lat": 26.8467, "lng": 80.9462, "radius_km": 10}
+
+
+def percentile(values, pct):
+    """Nearest-rank percentile; values must be non-empty."""
+    if not values:
+        raise ValueError("percentile of empty sequence")
+    ordered = sorted(values)
+    rank = max(1, math.ceil(pct / 100 * len(ordered)))
+    return ordered[rank - 1]
+
+
+def summarize(name, durations_ms, target_ms):
+    if not durations_ms:
+        raise ValueError("no durations")
+    p95 = percentile(durations_ms, 95)
+    return {"rpc": name, "runs": len(durations_ms),
+            "min_ms": round(min(durations_ms), 2),
+            "p50_ms": round(percentile(durations_ms, 50), 2),
+            "p95_ms": round(p95, 2), "max_ms": round(max(durations_ms), 2),
+            "target_ms": target_ms, "pass": p95 < target_ms}
+
+
+def seq_scan_relations(plan):
+    """All 'Relation Name' values under 'Seq Scan' nodes in an EXPLAIN plan."""
+    found = []
+    if isinstance(plan, dict):
+        if plan.get("Node Type") == "Seq Scan" and plan.get("Relation Name"):
+            found.append(plan["Relation Name"])
+        for child in plan.get("Plans", []):
+            found.extend(seq_scan_relations(child))
+    return found
+
+
+def operations(medicine_id):
+    """(name, sql, params) for every public RPC at the Lucknow demo point."""
+    lat, lng, radius = LUCKNOW["lat"], LUCKNOW["lng"], LUCKNOW["radius_km"]
+    return [
+        ("nearby_stores",
+         "select * from public.nearby_stores(%s,%s,%s)", (lat, lng, radius)),
+        ("search_medicines_empty_q",
+         "select * from public.search_medicines('',%s,%s,%s,30)", (lat, lng, radius)),
+        ("search_medicines_text",
+         "select * from public.search_medicines('paracetamol',%s,%s,%s,30)", (lat, lng, radius)),
+        ("medicine_store_prices",
+         "select * from public.medicine_store_prices(%s,%s,%s,%s)",
+         (medicine_id, lat, lng, radius)),
+        ("generic_alternatives",
+         "select * from public.generic_alternatives(%s,%s,%s,%s)",
+         (medicine_id, lat, lng, radius)),
+        ("basket_candidates",
+         "select * from public.basket_candidates(%s,%s,%s,%s)",
+         ([medicine_id], lat, lng, radius)),
+        ("deals_near", "select * from public.deals_near(%s,%s,%s)", (lat, lng, radius)),
+        ("categories", "select * from public.categories()", ()),
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs", type=int, default=20)
+    parser.add_argument("--target-ms", type=float, default=500.0,
+                        help="PRD p95 target for search RPCs")
+    parser.add_argument("--url", default=os.environ.get("DATABASE_URL")
+                        or os.environ.get("TEST_DATABASE_URL"))
+    args = parser.parse_args()
+    if not args.url:
+        print(json.dumps({"error": "DATABASE_URL or TEST_DATABASE_URL is required",
+                          "hint": "point this at a loaded local/staging database, "
+                                  "never production"}), file=sys.stderr)
+        return 2
+    import psycopg
+
+    results = []
+    with psycopg.connect(args.url) as db:
+        row = db.execute(
+            "select count(*), "
+            "(select id from public.medicines order by brand limit 1) "
+            "from public.medicines").fetchone()
+        if not row[1]:
+            print(json.dumps({"error": "medicines table is empty; load the "
+                            "Step 1 slice first (numbers on an empty catalog "
+                            "are not evidence)"}), file=sys.stderr)
+            return 2
+        print(json.dumps({"medicines": row[0], "sample_medicine_id": str(row[1])}),
+              file=sys.stderr)
+        for name, sql, params in operations(row[1]):
+            durations = []
+            for _ in range(args.runs):
+                start = time.perf_counter()
+                db.execute(sql, params).fetchall()
+                durations.append((time.perf_counter() - start) * 1000)
+            plan = db.execute(f"explain (analyze, buffers, format json) {sql}",
+                              params).fetchone()[0]
+            summary = summarize(name, durations, args.target_ms)
+            summary["explain_ms"] = round(plan[0]["Execution Time"], 2)
+            summary["seq_scans"] = seq_scan_relations(plan[0]["Plan"])
+            results.append(summary)
+    print(json.dumps({"target_ms": args.target_ms, "runs_each": args.runs,
+                      "results": results,
+                      "all_pass": all(r["pass"] for r in results)}, indent=2))
+    return 0 if all(r["pass"] for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+````
+
 ## `scripts/prepare_migrations.py`
 
 ````py
@@ -16417,6 +18110,8 @@ excluded = {
     ".hypothesis", ".agents", "data", "data_out",
 }
 out = ROOT / "docs/repository-files.md"
+# Generated data artifacts (git-ignored) are reproducible outputs, not source.
+generated = {"db/seed/catalog_prepared.csv", "db/seed/rx_worklist.csv"}
 files = sorted(
     p for p in ROOT.rglob("*")
     if p.is_file() and not any(part in excluded for part in p.relative_to(ROOT).parts)
@@ -16424,6 +18119,7 @@ files = sorted(
     and p != out and p.name not in {".env", ".env.local", "skills-lock.json"}
     and not p.name.endswith((".pyc", ".tsbuildinfo"))
     and "supabase/migrations" not in str(p)
+    and p.relative_to(ROOT).as_posix() not in generated
 )
 
 
@@ -18254,6 +19950,362 @@ def main():
     print(json.dumps(result, indent=2))
     if not result["within_target"]:
         raise SystemExit("Optimizer exceeded the 1.5 s target")
+
+
+if __name__ == "__main__":
+    main()
+
+````
+
+## `services/api/data_prep/generate_offers_dense.py`
+
+````py
+#!/usr/bin/env python3
+"""Generate dense synthetic stock offers for real OSM pharmacy stores in Lucknow.
+
+Stores and medicine IDs are taken verbatim from the existing data_out files;
+only stock quantities and prices are fabricated, and every output row is
+labelled ``source="demo"``.  The generator is fully deterministic:
+``random.Random(42)`` with the same inputs always yields the same output.
+
+Inputs (read-only):
+  services/api/data_out/stores_osm.csv
+  services/api/data_out/medicine_normalized.csv
+
+Output:
+  services/api/data_out/offers_dense.csv
+  header: source,store_id,medicine_id,price,mrp,qty,availability,distance_km
+"""
+import argparse
+import csv
+import json
+import math
+import random
+import sys
+from collections import Counter
+from pathlib import Path
+
+SEED = 42
+CENTER_LAT, CENTER_LNG = 26.8467, 80.9462
+TARGET_MEDICINES = 150
+MIN_PER_STORE = 60
+STOCK_FRACTION = 0.80
+
+# Common generics to force-include (one each, if present among eligible rows).
+# The alias covers the "amoxycillin" spelling used in this catalog's salt_key.
+COMMON_GENERICS = [
+    ("paracetamol", ("paracetamol",)),
+    ("amoxicillin", ("amoxicillin", "amoxycillin")),
+    ("cetirizine", ("cetirizine",)),
+    ("omeprazole", ("omeprazole",)),
+    ("diclofenac", ("diclofenac",)),
+    ("metformin", ("metformin",)),
+    ("azithromycin", ("azithromycin",)),
+    ("ibuprofen", ("ibuprofen",)),
+]
+
+QTY_CHOICES = [0, 2, 5, 10, 15, 25, 40]
+QTY_WEIGHTS = [5, 10, 15, 25, 20, 15, 10]
+
+FIELDS = ["source", "store_id", "medicine_id", "price", "mrp", "qty",
+          "availability", "distance_km"]
+
+
+def default_out_dir():
+    """data_out/ next to this script's package, else under the CWD."""
+    beside_script = Path(__file__).resolve().parents[1] / "data_out"
+    if (beside_script / "stores_osm.csv").exists():
+        return beside_script
+    cwd_candidate = Path.cwd() / "services" / "api" / "data_out"
+    if (cwd_candidate / "stores_osm.csv").exists():
+        return cwd_candidate
+    return beside_script
+
+
+def read_csv(path):
+    with Path(path).open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def parse_float(value):
+    try:
+        return float(str(value).replace("₹", "").replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def is_true(value):
+    return str(value or "").strip().lower() in {"true", "1", "yes", "t", "y"}
+
+
+def haversine_km(lat1, lng1, lat2, lng2):
+    a, b = math.radians(lat1), math.radians(lat2)
+    h = (math.sin((b - a) / 2) ** 2
+         + math.cos(a) * math.cos(b)
+         * math.sin(math.radians(lng2 - lng1) / 2) ** 2)
+    return 6371 * 2 * math.asin(min(1, math.sqrt(h)))
+
+
+def availability_for(qty):
+    if qty == 0:
+        return "out_of_stock"
+    if qty <= 5:
+        return "low"
+    return "in_stock"
+
+
+def is_single_salt(row):
+    """Single-salt iff salt_key has no '|' and composition (if parsable) has 1 entry."""
+    salt_key = (row.get("salt_key") or "").strip()
+    if not salt_key or "|" in salt_key:
+        return False
+    composition = (row.get("composition") or "").strip()
+    if composition:
+        try:
+            parsed = json.loads(composition)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, list) and len(parsed) != 1:
+            return False
+    return True
+
+
+def generic_haystack(row):
+    parts = [row.get(k) or "" for k in ("generic_name", "salt_key", "composition")]
+    return " ".join(parts).lower()
+
+
+def pick_stores(store_rows):
+    """All amenity=pharmacy stores; top up with pharmacy-named hospitals if <10."""
+    seen = set()
+    usable = []
+    for row in store_rows:
+        store_id = (row.get("store_id") or "").strip()
+        lat, lng = parse_float(row.get("lat")), parse_float(row.get("lng"))
+        if not store_id or store_id in seen or lat is None or lng is None:
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            continue
+        seen.add(store_id)
+        usable.append(row)
+
+    pharmacies = [r for r in usable if (r.get("amenity") or "").strip() == "pharmacy"]
+    stores = list(pharmacies)
+    if len(stores) < 10:
+        for row in usable:
+            if len(stores) >= 25:
+                break
+            if (row.get("amenity") or "").strip() == "hospital" \
+                    and "pharmacy" in (row.get("name") or "").lower() \
+                    and row not in stores:
+                stores.append(row)
+    return stores
+
+
+def pick_medicines(medicine_rows):
+    """150 eligible medicines: common generics first, then Random(42) shuffle."""
+    eligible = []
+    seen_ids = set()
+    for row in medicine_rows:
+        medicine_id = (row.get("medicine_id") or "").strip()
+        if not medicine_id or medicine_id in seen_ids:
+            continue
+        mrp = parse_float(row.get("mrp"))
+        if mrp is None or not (5 <= mrp <= 2000):
+            continue
+        if (row.get("form") or "").strip().lower() not in {"tablet", "capsule", "syrup"}:
+            continue
+        if is_true(row.get("is_discontinued")):
+            continue
+        if not is_single_salt(row):
+            continue
+        seen_ids.add(medicine_id)
+        eligible.append(row)
+
+    shuffled = list(eligible)
+    random.Random(SEED).shuffle(shuffled)
+
+    selected, selected_ids = [], set()
+    # Include one medicine per common generic (first hit in shuffled order).
+    for _generic, aliases in COMMON_GENERICS:
+        for row in shuffled:
+            if row["medicine_id"] in selected_ids:
+                continue
+            haystack = generic_haystack(row)
+            if any(alias in haystack for alias in aliases):
+                selected.append(row)
+                selected_ids.add(row["medicine_id"])
+                break
+    # Fill the rest from the shuffled eligible list.
+    for row in shuffled:
+        if len(selected) >= TARGET_MEDICINES:
+            break
+        if row["medicine_id"] not in selected_ids:
+            selected.append(row)
+            selected_ids.add(row["medicine_id"])
+    return selected, len(eligible)
+
+
+def build_stock(stores_sorted, medicine_ids, rng):
+    """store_id -> set(medicine_id), ~80% per store, with density floors enforced."""
+    target = max(MIN_PER_STORE, round(STOCK_FRACTION * len(medicine_ids)))
+    target = min(target, len(medicine_ids))
+    stock = {}
+    for store in stores_sorted:
+        stock[store["store_id"]] = set(rng.sample(list(medicine_ids), target))
+
+    # Floor 1: at least MIN_PER_STORE medicines per store.
+    for store_id, meds in stock.items():
+        if len(meds) < MIN_PER_STORE:
+            missing = [m for m in medicine_ids if m not in meds]
+            meds.update(rng.sample(missing, MIN_PER_STORE - len(meds)))
+
+    # Floor 2: every medicine stocked by at least 60% of stores.
+    n_stores = len(stores_sorted)
+    min_coverage = math.ceil(0.60 * n_stores)
+    coverage = Counter()
+    for meds in stock.values():
+        coverage.update(meds)
+    for medicine_id in medicine_ids:
+        if coverage[medicine_id] >= min_coverage:
+            continue
+        missing_stores = [s["store_id"] for s in stores_sorted
+                          if medicine_id not in stock[s["store_id"]]]
+        rng.shuffle(missing_stores)
+        for store_id in missing_stores[:min_coverage - coverage[medicine_id]]:
+            stock[store_id].add(medicine_id)
+            coverage[medicine_id] += 1
+    return stock
+
+
+def build_rows(stores_sorted, selected_medicines, stock, rng):
+    mrp_by_id = {m["medicine_id"]: parse_float(m["mrp"]) for m in selected_medicines}
+    # One seeded price factor per store.
+    store_factor = {s["store_id"]: rng.uniform(0.92, 1.05) for s in stores_sorted}
+    distance_by_store = {
+        s["store_id"]: round(haversine_km(
+            CENTER_LAT, CENTER_LNG, parse_float(s["lat"]), parse_float(s["lng"])), 4)
+        for s in stores_sorted
+    }
+
+    pairs = sorted((store_id, medicine_id)
+                   for store_id, meds in stock.items() for medicine_id in meds)
+    rows = []
+    for store_id, medicine_id in pairs:
+        mrp = mrp_by_id[medicine_id]
+        price = round(min(mrp, mrp * rng.uniform(0.55, 0.98)
+                          * store_factor[store_id]), 2)
+        price = max(1.0, min(price, mrp))
+        qty = rng.choices(QTY_CHOICES, weights=QTY_WEIGHTS, k=1)[0]
+        rows.append({
+            "source": "demo",
+            "store_id": store_id,
+            "medicine_id": medicine_id,
+            "price": f"{price:.2f}",
+            "mrp": f"{mrp:.2f}",
+            "qty": qty,
+            "availability": availability_for(qty),
+            "distance_km": f"{distance_by_store[store_id]:.4f}",
+        })
+    rows.sort(key=lambda r: (r["store_id"], r["medicine_id"]))
+    return rows
+
+
+def validate(rows, all_store_ids, selected_ids, mrp_by_id, coords_by_store,
+             n_stores, n_medicines):
+    pairs = [(r["store_id"], r["medicine_id"]) for r in rows]
+    assert len(pairs) == len(set(pairs)), "duplicate (store_id, medicine_id) pair"
+    assert pairs == sorted(pairs), "rows are not sorted by store_id, medicine_id"
+
+    per_store = Counter(r["store_id"] for r in rows)
+    per_medicine = Counter(r["medicine_id"] for r in rows)
+    assert set(per_store) == set(coords_by_store), "store set mismatch"
+    assert all(c >= MIN_PER_STORE for c in per_store.values()), "store below min density"
+    min_coverage = math.ceil(0.60 * n_stores)
+    assert set(per_medicine) == set(selected_ids), "medicine set mismatch"
+    assert all(c >= min_coverage for c in per_medicine.values()), \
+        "medicine below 60% store coverage"
+    assert n_stores == len(per_store) and n_medicines == len(per_medicine)
+
+    for row in rows:
+        assert row["source"] == "demo"
+        assert row["store_id"] in all_store_ids, "store_id not in stores_osm.csv"
+        assert row["medicine_id"] in selected_ids, "medicine_id not in selection"
+        price, mrp, qty = float(row["price"]), float(row["mrp"]), int(row["qty"])
+        assert abs(mrp - mrp_by_id[row["medicine_id"]]) < 1e-9, "mrp mismatch"
+        assert 1.0 <= price <= mrp, "price out of bounds"
+        assert qty >= 0 and qty in QTY_CHOICES, "qty not an allowed weighted choice"
+        assert row["availability"] == availability_for(qty), "availability/qty mismatch"
+        lat, lng = coords_by_store[row["store_id"]]
+        recomputed = haversine_km(CENTER_LAT, CENTER_LNG, lat, lng)
+        assert abs(float(row["distance_km"]) - recomputed) <= 0.01, \
+            "distance_km does not recompute within 0.01 km"
+    return per_store, per_medicine
+
+
+def main():
+    out_dir = default_out_dir()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stores", default=out_dir / "stores_osm.csv")
+    parser.add_argument("--medicines", default=out_dir / "medicine_normalized.csv")
+    parser.add_argument("--output", default=out_dir / "offers_dense.csv")
+    args = parser.parse_args()
+
+    store_rows = read_csv(args.stores)
+    medicine_rows = read_csv(args.medicines)
+    all_store_ids = {(r.get("store_id") or "").strip() for r in store_rows} - {""}
+
+    stores = pick_stores(store_rows)
+    if not stores:
+        raise SystemExit("No usable pharmacy stores found in stores_osm.csv")
+    stores_sorted = sorted(stores, key=lambda r: r["store_id"].strip())
+
+    selected, n_eligible = pick_medicines(medicine_rows)
+    if not selected:
+        raise SystemExit("No eligible medicines found in medicine_normalized.csv")
+    medicine_ids = [m["medicine_id"] for m in selected]
+
+    rng = random.Random(SEED)
+    stock = build_stock(stores_sorted, medicine_ids, rng)
+    rows = build_rows(stores_sorted, selected, stock, rng)
+
+    coords_by_store = {s["store_id"]: (parse_float(s["lat"]), parse_float(s["lng"]))
+                       for s in stores_sorted}
+    mrp_by_id = {m["medicine_id"]: parse_float(m["mrp"]) for m in selected}
+    selected_ids = set(medicine_ids)
+    per_store, per_medicine = validate(
+        rows, all_store_ids, selected_ids, mrp_by_id, coords_by_store,
+        n_stores=len(stores_sorted), n_medicines=len(selected))
+
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    # Re-read the written file and re-validate what is actually on disk.
+    with output_path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        assert reader.fieldnames == FIELDS, f"bad header: {reader.fieldnames}"
+        disk_rows = list(reader)
+    assert len(disk_rows) == len(rows), "row count changed on disk"
+    validate(disk_rows, all_store_ids, selected_ids, mrp_by_id, coords_by_store,
+             n_stores=len(stores_sorted), n_medicines=len(selected))
+
+    n_rows = len(rows)
+    n_oos = sum(1 for r in rows if r["availability"] == "out_of_stock")
+    discounts = [100.0 * (float(r["mrp"]) - float(r["price"])) / float(r["mrp"])
+                 for r in rows]
+    print(f"stores_used: {len(per_store)}")
+    print(f"medicines_used: {len(per_medicine)} (eligible pool: {n_eligible})")
+    print(f"rows: {n_rows}")
+    print(f"out_of_stock_pct: {100.0 * n_oos / n_rows:.2f}% ({n_oos}/{n_rows})")
+    print(f"discount_vs_mrp_pct: min={min(discounts):.2f}% max={max(discounts):.2f}%")
+    print(f"per_store_rows: min={min(per_store.values())} max={max(per_store.values())}")
+    print(f"per_medicine_stores: min={min(per_medicine.values())} "
+          f"max={max(per_medicine.values())} (of {len(stores_sorted)} stores)")
+    print(f"output: {output_path}")
 
 
 if __name__ == "__main__":

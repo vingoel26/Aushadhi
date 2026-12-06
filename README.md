@@ -122,22 +122,23 @@ ignored build/dependency artifacts.
 
 ## Commands
 
-| Command                                               | Purpose                                               |
-| ----------------------------------------------------- | ----------------------------------------------------- |
-| `make setup`                                          | Install npm workspaces and Python virtual environment |
-| `make dev`                                            | Both Next.js dev servers                              |
-| `make api`                                            | FastAPI with reload                                   |
-| `npm run build`                                       | Production builds for both web apps                   |
-| `npm run typecheck`                                   | Strict TypeScript checks                              |
-| `npm test`                                            | Customer freshness and shop CSV tests                 |
-| `.venv/bin/pytest services/api/tests`                 | API tests and optimizer properties                    |
-| `npx playwright install chromium && npm run test:e2e` | Browser journey                                       |
-| `npm run lint`                                        | ESLint and formatting checks                          |
-| `npm run format`                                      | Format supported source files                         |
-| `.venv/bin/ruff check services/api scripts db/seed`   | Python lint                                           |
-| `npm run db:start` / `npm run db:reset`               | Local Supabase lifecycle                              |
-| `make contracts`                                      | Export OpenAPI and generate TypeScript API types      |
-| `npm run docs:files`                                  | Rebuild full-code documentation                       |
+| Command                                                | Purpose                                                      |
+| ------------------------------------------------------ | ------------------------------------------------------------ |
+| `make setup`                                           | Install npm workspaces and Python virtual environment        |
+| `make dev`                                             | Both Next.js dev servers                                     |
+| `make api`                                             | FastAPI with reload                                          |
+| `npm run build`                                        | Production builds for both web apps                          |
+| `npm run typecheck`                                    | Strict TypeScript checks                                     |
+| `npm test`                                             | Customer freshness and shop CSV tests                        |
+| `.venv/bin/pytest services/api/tests`                  | API tests and optimizer properties                           |
+| `npx playwright install chromium && npm run test:e2e`  | Browser journey                                              |
+| `npm run lint`                                         | ESLint and formatting checks                                 |
+| `npm run format`                                       | Format supported source files                                |
+| `.venv/bin/ruff check services/api scripts db/seed`    | Python lint                                                  |
+| `npm run db:start` / `npm run db:reset`                | Local Supabase lifecycle                                     |
+| `make contracts`                                       | Export OpenAPI and generate TypeScript API types             |
+| `DATABASE_URL=… .venv/bin/python scripts/perf_rpcs.py` | Measure public-RPC p95 + EXPLAIN seq scans (needs loaded DB) |
+| `npm run docs:files`                                   | Rebuild full-code documentation                              |
 
 Database integration tests (use a disposable local database):
 
@@ -200,10 +201,39 @@ The seed intentionally contains three synthetic medicines and two demo stores,
 not 2,000 invented real products.
 
 ```bash
+# Bridge P3's normalized catalog (services/api/data_out/) into importer format.
+# Dry-run only: prints a QA report and writes git-ignored catalog_prepared.csv.
+# Defaults: curated 10,000-row slice, Jan Aushadhi group as category where
+# mapped (else Uncategorized). No repo dataset provides Rx status, so unknown
+# salt_keys default to rx_required=true; pass a pharmacist-confirmed
+# --rx-map salt_key,rx_required,schedule CSV to override per salt_key.
+.venv/bin/python db/seed/prepare_catalog.py
+
+# No repo dataset provides Rx status. Generate the pharmacist worklist for the
+# prepared slice (one row per salt_key), fill rx_required/schedule, validate,
+# then rebuild the catalog with --rx-map (blank rows keep the safe default).
+.venv/bin/python db/seed/prepare_rx_worklist.py
+.venv/bin/python db/seed/prepare_rx_worklist.py --validate db/seed/rx_worklist.csv
+.venv/bin/python db/seed/prepare_catalog.py --rx-map db/seed/rx_worklist.csv
+
+# Reference prices (Jan Aushadhi ceilings): dry-run QA report by default.
+# One row per (salt_key, drug_code); conflicting MRPs across packs/forms are
+# reported and preserved, not collapsed (see docs/architecture.md).
+.venv/bin/python db/seed/import_reference_prices.py
+
 .venv/bin/python db/seed/import_catalog.py catalog.csv \
   --source 'dataset provenance' --licence 'verified reuse licence'
 # Add --commit only after reviewing the printed QA report.
 .venv/bin/python db/seed/import_osm.py pharmacies-overpass.json
+
+# Stores + demo offers (CSV path: pharmacies only by default, verified=false
+# forced, OSM store_ids preserved). Offers load as batches + purchase
+# movements, never direct store_stock inserts; run once after a DB reset.
+# Force-include offer medicines in the slice first (see prepare_catalog.py):
+.venv/bin/python db/seed/prepare_catalog.py \
+  --include-medicines services/api/data_out/offers_dense.csv
+.venv/bin/python db/seed/import_osm.py services/api/data_out/stores_osm.csv
+.venv/bin/python db/seed/import_demo_offers.py
 ```
 
 Imports require `DATABASE_ADMIN_URL` only when committing. Catalog CSV columns

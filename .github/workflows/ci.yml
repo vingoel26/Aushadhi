@@ -18,6 +18,9 @@ jobs:
       - run: npm run typecheck && npm test && npm run lint
       - run: ruff check services/api scripts db/seed
       - run: pytest services/api/tests
+      # Database-independent db/tests (importers, worklist, realtime contract,
+      # perf harness); DB integration tests self-skip without TEST_DATABASE_URL.
+      - run: pytest db/tests
       - run: npm run build
       - run: python scripts/export_contracts.py
       - run: git diff --exit-code packages/contracts/openapi.yaml
