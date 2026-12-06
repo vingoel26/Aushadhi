@@ -17,18 +17,68 @@ from app.models import Optimize
 from app.optimizer import optimize
 
 client = TestClient(app)
-MID = "10000000-0000-4000-8000-000000000001"
-RX_ID = "10000000-0000-4000-8000-000000000003"
+# Stub catalog/offers are verbatim dataset rows (medicine_normalized.csv,
+# offers_dense.csv in services/api/data_out). The API has no demo mode; these
+# tests stub the repository's DB adapter instead of a live database.
+MID = "f5fea0b0-fff7-5ea5-874b-13fca6b2a780"  # aeldolo 650mg tablet
+SIBLING_ID = "1a8b906f-391c-5a3e-bcab-b12be1a4fb51"  # lupipara 650mg tablet
+RX_ID = "12c46b37-a156-530e-98a8-141f35159104"  # zedmox 500mg capsule
+CATALOG = [
+    {"medicine_id": MID, "brand": "aeldolo 650mg tablet", "generic_name": "paracetamol",
+     "composition": [{"salt": "paracetamol", "strength": "650 mg"}],
+     "salt_key": "paracetamol:650mg", "strength": "650 mg", "form": "tablet",
+     "pack_size": "strip of 10 tablets", "manufacturer": "aelida healthcare",
+     "category": "analgesic/antipyretic/anti-inflammatory", "mrp": 18.0,
+     "rx_required": False, "is_jan_aushadhi": False},
+    {"medicine_id": SIBLING_ID, "brand": "lupipara 650mg tablet", "generic_name": "paracetamol",
+     "composition": [{"salt": "paracetamol", "strength": "650 mg"}],
+     "salt_key": "paracetamol:650mg", "strength": "650 mg", "form": "tablet",
+     "pack_size": "strip of 10 tablets", "manufacturer": "lupin ltd",
+     "category": "analgesic/antipyretic/anti-inflammatory", "mrp": 15.39,
+     "rx_required": False, "is_jan_aushadhi": False},
+    {"medicine_id": RX_ID, "brand": "zedmox 500mg capsule", "generic_name": "amoxycillin",
+     "composition": [{"salt": "amoxycillin", "strength": "500 mg"}],
+     "salt_key": "amoxycillin:500mg", "strength": "500 mg", "form": "capsule",
+     "pack_size": "strip of 10 capsules", "manufacturer": "zedwell private limited",
+     "category": "antibiotics", "mrp": 59.65, "rx_required": True, "is_jan_aushadhi": False},
+]
+OFFERS = [
+    {"medicine_id": MID, "store_id": "f3937bf6-e95e-585c-a464-08b138f5aa2e", "price": 11.80,
+     "mrp": 18.0, "availability": "in_stock", "distance_km": 5.0277},
+    {"medicine_id": MID, "store_id": "df07a72a-986a-57b9-a9db-e3aa466679f2", "price": 12.28,
+     "mrp": 18.0, "availability": "in_stock", "distance_km": 6.254},
+    {"medicine_id": RX_ID, "store_id": "532d5854-f9a8-5490-9c82-c60e398e6c93", "price": 31.55,
+     "mrp": 59.65, "availability": "in_stock", "distance_km": 3.2411},
+]
+
+
+def _stub_medicine(medicine_id):
+    found = next((m for m in CATALOG if m["medicine_id"] == str(medicine_id)), None)
+    if not found:
+        raise HTTPException(404, "Unknown medicine")
+    return found
+
+
+@pytest.fixture(autouse=True)
+def stub_repository(monkeypatch):
+    monkeypatch.setattr(repository, "catalog", lambda: [dict(m) for m in CATALOG])
+    monkeypatch.setattr(repository, "candidates",
+                        lambda ids, lat, lng, radius: [dict(o) for o in OFFERS
+                                                       if str(o["medicine_id"]) in {str(i) for i in ids}
+                                                       and o["distance_km"] <= radius])
+    monkeypatch.setattr(repository, "medicine", _stub_medicine)
+    monkeypatch.setattr(repository, "cached_info", lambda medicine_id: None)
+    monkeypatch.setattr(repository, "save_info", lambda *args: None)
 
 
 def test_health_and_unknown_refusal():
-    assert client.get("/health").json()["mode"] == "demo"
+    assert client.get("/health").json()["mode"] == "live"
     assert client.get("/v1/medicines/00000000-0000-4000-8000-000000000000/info").status_code == 404
 
 
 def test_strength_conflict_and_ambiguity_require_review():
     data = repository.catalog()
-    assert matching.match("Demo Paracetamol 250 mg", data).medicine_id is None
+    assert matching.match("aeldolo 250 mg tablet", data).medicine_id is None
     assert matching.match("?mox 500", data).medicine_id is None
 
 
@@ -62,7 +112,7 @@ def test_plan_totals_and_no_invented_offers(qty):
     rows = repository.candidates([MID], request.lat, request.lng, 10)
     plans = optimize(request, rows, data)
     cheapest = next(p for p in plans if p.plan_id == "cheapest")
-    assert cheapest.total == 12*qty
+    assert cheapest.total == pytest.approx(11.80*qty)
     for plan in plans:
         assert plan.total == sum(s.subtotal for s in plan.stores)
         assert not plan.missing
@@ -98,21 +148,20 @@ def test_matching_normalizes_pharmacy_shorthand_and_strength_units():
 
 
 def test_matching_keeps_uncertainty_and_non_latin_text():
-    single = [{"medicine_id": UUID(MID), "brand": "Demo Paracetamol 500", "generic_name": "Paracetamol",
-               "composition": [{"salt": "paracetamol"}], "strength": "500 mg", "form": "tablet"}]
-    assert matching.match("Demo Paracetamol 500", single).medicine_id == UUID(MID)
+    single = [dict(CATALOG[0], medicine_id=UUID(MID))]
+    assert matching.match("aeldolo 650mg tablet", single).medicine_id == UUID(MID)
     # The "?" must be the reason for not selecting, not a low score.
-    assert matching.match("?Demo Paracetamol 500", single).medicine_id is None
+    assert matching.match("?aeldolo 650mg tablet", single).medicine_id is None
     assert matching.normalize("पैरासिटामोल 500") != ""
 
 
 def test_basket_check_groups_salts_and_flags_rx():
     response = client.post("/v1/basket/check",
-                           json={"medicine_ids": [MID, "10000000-0000-4000-8000-000000000002", RX_ID]})
+                           json={"medicine_ids": [MID, SIBLING_ID, RX_ID]})
     assert response.status_code == 200
     body = response.json()
-    assert body["duplicate_salt"] == [{"salt_key": "paracetamol:500mg",
-                                       "medicine_ids": [MID, "10000000-0000-4000-8000-000000000002"]}]
+    assert body["duplicate_salt"] == [{"salt_key": "paracetamol:650mg",
+                                       "medicine_ids": [MID, SIBLING_ID]}]
     assert body["rx_required"] == [RX_ID]
     assert client.post("/v1/basket/check",
                        json={"medicine_ids": ["00000000-0000-4000-8000-000000000000"]}).status_code == 404
@@ -195,7 +244,7 @@ def test_scan_prescription_sends_image_as_openai_input_image(monkeypatch):
 
     async def fake_generate(content, schema=None, schema_name=None):
         captured.update(content=content, schema=schema, schema_name=schema_name)
-        return {"items": [{"name": "Demo Paracetamol", "strength": "500 mg", "form": "tablet",
+        return {"items": [{"name": "aeldolo", "strength": "650 mg", "form": "tablet",
                            "dose": None, "frequency": None, "duration": None}]}
 
     monkeypatch.setattr(ai, "generate", fake_generate)
@@ -204,7 +253,7 @@ def test_scan_prescription_sends_image_as_openai_input_image(monkeypatch):
                            files={"image": ("rx.png", b"\x89PNG\r\n\x1a\nrest", "image/png")})
     assert response.status_code == 200
     item = response.json()["items"][0]
-    assert item["parsed"]["name"] == "Demo Paracetamol"
+    assert item["parsed"]["name"] == "aeldolo"
     assert captured["schema"] is ai.OCR_SCHEMA
     assert captured["schema_name"] == "prescription_scan"
     assert captured["content"][1]["type"] == "input_image"
@@ -218,7 +267,7 @@ def _stub_generate(monkeypatch, items):
 
 
 def test_scan_with_stock_attaches_store_offers(monkeypatch):
-    _stub_generate(monkeypatch, [{"name": "Demo Paracetamol 500", "strength": None,
+    _stub_generate(monkeypatch, [{"name": "aeldolo 650mg tablet", "strength": None,
                                   "form": None, "dose": None, "frequency": None, "duration": None}])
     limits.clear()
     response = client.post("/v1/scan/prescription/stock?lat=26.85&lng=80.95&radius_km=10",
@@ -251,9 +300,9 @@ def test_scan_with_stock_unknown_medicine_has_no_offers(monkeypatch):
 
 
 def test_scan_with_stock_ambiguous_keeps_candidate_offers(monkeypatch):
-    # Generic "Paracetamol 500 mg tablet" ties two demo products: nothing is
+    # Generic "Paracetamol 650 mg tablet" ties two catalog products: nothing is
     # auto-selected, but the best candidate's stock is surfaced for review.
-    _stub_generate(monkeypatch, [{"name": "Paracetamol", "strength": "500 mg",
+    _stub_generate(monkeypatch, [{"name": "Paracetamol", "strength": "650 mg",
                                   "form": "tablet", "dose": None, "frequency": None, "duration": None}])
     limits.clear()
     response = client.post("/v1/scan/prescription/stock?lat=26.85&lng=80.95&radius_km=10",

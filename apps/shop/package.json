@@ -13,6 +13,8 @@
     "@sasta/contracts": "*",
     "@sasta/ui-tokens": "*",
     "@supabase/supabase-js": "^2.80.0",
+    "leaflet": "^1.9.4",
+    "react-leaflet": "^5.0.0",
     "next": "^15.5.12",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
@@ -21,6 +23,7 @@
   },
   "devDependencies": {
     "@types/papaparse": "^5.3.16",
+    "@types/leaflet": "^1.9.21",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0"
   }

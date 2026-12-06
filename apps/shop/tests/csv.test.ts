@@ -19,3 +19,28 @@ test("quoted fields survive CSV parsing", () => {
 test("spreadsheet formulas are escaped on export", () => {
   assert.match(exportCSV([{ brand: "=1+1" }]), /'=1\+1/);
 });
+const header =
+  "medicine_id,batch_no,expiry,qty,purchase_price,selling_price,mrp";
+const id = "10000000-0000-4000-8000-000000000001";
+test("blank prices and impossible calendar dates cannot pass dry-run", () => {
+  for (const row of [
+    `${id},B,2099-01-01,1,,2,3`,
+    `${id},B,2099-02-31,1,1,2,3`,
+    `${id},B,2099-01-01,1,1,2.001,3`,
+    `${id},B,2099-01-01,1,1,Infinity,3`,
+  ])
+    assert.ok(parseStockCSV(`${header}\n${row}`).errors.length);
+});
+test("missing/extra headers and over-limit imports are rejected", () => {
+  assert.ok(parseStockCSV(`medicine_id,batch_no\n${id},B`).errors.length);
+  assert.ok(
+    parseStockCSV(`${header},qty\n${id},B,2099-01-01,1,1,2,3,1`).errors.length,
+  );
+  const result = parseStockCSV(
+    `${header}\n` +
+      Array.from({ length: 1001 }, () => `${id},B,2099-01-01,1,1,2,3`).join(
+        "\n",
+      ),
+  );
+  assert.ok(result.errors.includes("Maximum 1000 rows per import"));
+});

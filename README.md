@@ -26,10 +26,14 @@ In a second terminal:
 make dev
 ```
 
-- Customer: http://localhost:3000 — labelled synthetic demo catalog and map.
+- Customer: http://localhost:3000 — reads the live catalog through Supabase RPCs.
 - Shop: http://localhost:3001/shop — setup/sign-in shell; transactions need Supabase.
-- API: http://localhost:8000/docs — matching, basket checks and optimization run on demo fixtures.
+- API: http://localhost:8000/docs — matching, basket checks and optimization run on the live DB catalog.
 - Health: http://localhost:8000/health.
+
+There is no demo/mock mode: both apps and the API read the dataset seeded into
+Supabase (see "Full local stack" below). Without a seeded database the
+customer app lists no medicines and shows a load error with retry.
 
 OCR and AI text require `OPENAI_API_KEY`; without it, the API returns an explicit
 503 and the UI supports manual medicine entry. There is no fabricated OCR output.
@@ -45,14 +49,29 @@ make db
 npx supabase status
 ```
 
-This orders owner-managed SQL migrations, starts local Supabase and resets/seeds
-the database. **Reset deletes local database data.** Studio is at
-http://localhost:54323.
+This orders owner-managed SQL migrations, starts local Supabase and resets
+the database to the schema (the SQL seed no longer inserts demo rows).
+**Reset deletes local database data.** Studio is at http://localhost:54323.
 
-1. Put the displayed API URL and **anon** key into both apps' `.env.local`.
-2. Set customer `NEXT_PUBLIC_USE_MOCKS=0`.
+1. Load the project dataset (`services/api/data_out`) into the fresh database:
+
+   ```bash
+   DATABASE_ADMIN_URL='postgresql://postgres:postgres@127.0.0.1:54322/postgres' \
+     .venv/bin/python db/seed/import_dataset.py --commit
+   ```
+
+   This imports the 23 OSM pharmacy stores, the 150 stocked medicines from
+   `medicine_normalized.csv` (or the full catalog with `--all-medicines`) and
+   their `offers_dense.csv` stock as batches. Prices/quantities in
+   `offers_dense.csv` are generated synthetic stock (seed 42, see
+   `services/api/data_prep/generate_offers_dense.py`); store and medicine
+   identities are real dataset rows. All imported medicines start as
+   `rx_required=true` until a pharmacist classifies them
+   (`rx_flags_needed.csv` lists the pending salt_keys).
+
+2. Put the displayed API URL and **anon** key into both apps' `.env.local`.
 3. Sign up in `/shop`, onboard a store, then add stock from the seeded catalog.
-   Seeded demo stores deliberately have no owner; new shop accounts own their
+   Seeded OSM stores deliberately have no owner; new shop accounts own their
    newly onboarded stores.
 4. For the API's live database mode, provision scoped logins:
 
@@ -62,7 +81,6 @@ http://localhost:54323.
    ```
 
 5. Set root `.env`:
-   - `USE_DEMO_DATA=false`
    - `DATABASE_READONLY_URL`: connection URL using `sasta_api_reader`
    - `DATABASE_SERVICE_URL`: connection URL using `sasta_api_writer`
    - `RX_TOKEN_SECRET`: a random secret of at least 32 characters
@@ -103,7 +121,7 @@ apps/customer/           Customer search, detail, review, basket, map and option
 apps/shop/               Shop Auth, onboarding, inventory, billing, CSV, deals, pickup
 services/api/app/        Routes, models, configuration, DB adapter, OpenAI vision, matching, optimizer, tokens
 services/api/tests/      Guardrails and optimizer property tests
-packages/contracts/     OpenAPI, generated API/DB types, shared models, dev fixtures
+packages/contracts/     OpenAPI, generated API/DB types, shared models
 packages/ui-tokens/     Tailwind colors, spacing and typography
 db/migrations/catalog/  Catalog, stores, reference prices, public RPCs, RLS and grants
 db/migrations/ledger/   Ledger, atomic invoices, deals, holds and pickup lifecycle
@@ -154,13 +172,14 @@ CONTRACT_DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:54322/postgres?s
   .venv/bin/python scripts/export_contracts.py
 ```
 
-CI checks application builds, types, lint, API/unit/browser tests, contract drift
-and a clean local-Supabase migration with database integration tests.
+CI checks application builds, types, lint and contract drift. Automated test
+execution in CI is currently disabled; tests remain available locally.
 
 ## Contracts and behavior
 
 - [PRD](docs/PRD.md), [requirement-to-file map](docs/requirements.md),
   [architecture and tradeoffs](docs/architecture.md).
+- [Shop implementation, new RPC handoff and pilot acceptance](docs/shop-implementation.md).
 - All eight public read RPCs and all nine PRD API routes are defined.
 - Exact quantities and licence/GSTIN data are unavailable to anonymous clients.
 - Purchases/adjustments/sales append movements. Sales lock the store and batches,
@@ -197,8 +216,10 @@ complete medical/localization review remains a pilot acceptance task.
 
 ## Data import and administration
 
-The seed intentionally contains three synthetic medicines and two demo stores,
-not 2,000 invented real products.
+The dataset seed (`db/seed/import_dataset.py`) loads the prepared dataset in
+`services/api/data_out`: OSM pharmacy stores, the stocked subset of the
+normalized brand catalog, and its deterministic synthetic offers (labelled by
+generator seed, not presented as real-time shop inventory).
 
 ```bash
 # Bridge P3's normalized catalog (services/api/data_out/) into importer format.
@@ -250,10 +271,10 @@ Do not expose platform administrator credentials in the web apps.
 
 - Vercel: separate projects for `apps/customer` and `apps/shop`, install from the
   workspace root; configure each app's public environment values.
-- Customer production builds disable and exclude fixtures, regardless of the
-  development flag. Provide live Supabase configuration at build time.
+- Customer reads live Supabase RPCs only; provide live Supabase configuration
+  at build time and seed the dataset before launch.
 - API: `docker build -f services/api/Dockerfile -t sasta-api .`, then run with
-  production env. It rejects demo mode or a missing/weak token secret.
+  production env. It rejects a missing/weak token secret or DB config.
 - Supabase: review migrations, `npm run db:prepare`, link the correct project,
   and `npx supabase db push`. Provision scoped logins separately.
 - Set CORS to actual customer/shop origins. Use TLS database connections for

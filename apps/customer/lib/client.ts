@@ -5,14 +5,12 @@ import {
   type Medicine,
   type Price,
   type Store,
+  type RpcArgs,
 } from "@sasta/contracts";
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 export const supabase = url && key ? createClient(url, key) : null;
-export const demo =
-  process.env.NODE_ENV !== "production" &&
-  process.env.NEXT_PUBLIC_USE_MOCKS !== "0";
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(
@@ -39,8 +37,9 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export async function rpc<T>(
-  name: string,
-  args: Record<string, unknown> = {},
+  ...[name, args]: {
+    [Name in keyof RpcArgs]: [Name, RpcArgs[Name]];
+  }[keyof RpcArgs]
 ): Promise<T> {
   if (!supabase) throw new Error("Configure Supabase to use live data.");
   const { data, error } = await supabase.rpc(name, args);
@@ -49,49 +48,39 @@ export async function rpc<T>(
 }
 
 export type Location = typeof LUCKNOW;
-async function fixtures() {
-  if (!demo) throw new Error("Demo fixtures unavailable in production");
-  return (await import("@sasta/contracts/fixtures")).default;
-}
 export async function search(
   q: string,
   location: Location,
 ): Promise<Medicine[]> {
-  if (!demo) return rpc("search_medicines", { q, ...location, lim: 100 });
-  const data = await fixtures();
-  return data.medicines.filter((m) =>
-    `${m.brand} ${m.generic_name} ${m.category}`
-      .toLowerCase()
-      .includes(q.toLowerCase()),
-  );
+  return rpc("search_medicines", { q, ...location, lim: 100 });
+}
+export async function categories(): Promise<string[]> {
+  const rows = await rpc<{ category: string }[]>("categories", {});
+  return rows.map((row) => row.category);
 }
 export async function prices(
   medicine_id: string,
   location: Location,
 ): Promise<Price[]> {
-  if (!demo) return rpc("medicine_store_prices", { medicine_id, ...location });
-  const data = await fixtures();
-  return data.offers
-    .filter((o) => data.medicines[o.medicine].medicine_id === medicine_id)
-    .map((o) => ({
-      ...(data.stores[o.store] as Store),
-      medicine_id,
-      price: o.price,
-      mrp: data.medicines[o.medicine].mrp,
-      availability: o.qty <= 5 ? ("low" as const) : ("in_stock" as const),
-      updated_at: "2026-01-01T00:00:00Z",
-      deals: [],
-    }));
+  return rpc("medicine_store_prices", { medicine_id, ...location });
 }
 export async function nearby(location: Location): Promise<Store[]> {
-  if (!demo) return rpc("nearby_stores", { ...location });
-  return (await fixtures()).stores as Store[];
+  return rpc("nearby_stores", { ...location });
 }
-export function ageLabel(timestamp: string, now = Date.now()) {
-  const minutes = Math.max(
-    0,
-    Math.floor((now - Date.parse(timestamp)) / 60_000),
-  );
+export function ageLabel(
+  timestamp: string,
+  now = Date.now(),
+  lang: "en" | "hi" = "en",
+) {
+  const time = Date.parse(timestamp);
+  if (!Number.isFinite(time))
+    return lang === "hi" ? "अपडेट का समय उपलब्ध नहीं" : "Update time unavailable";
+  const minutes = Math.max(0, Math.floor((now - time) / 60_000));
+  if (lang === "hi") {
+    if (minutes < 1) return "अभी अपडेट हुआ";
+    const elapsed = new Intl.RelativeTimeFormat("hi", { numeric: "always" });
+    return `अपडेट: ${minutes < 60 ? elapsed.format(-minutes, "minutes") : elapsed.format(-Math.floor(minutes / 60), "hours")}`;
+  }
   return minutes < 1
     ? "Updated just now"
     : `Updated ${minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} hr`} ago`;

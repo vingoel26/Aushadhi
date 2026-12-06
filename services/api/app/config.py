@@ -6,7 +6,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     app_env: str = "development"
-    use_demo_data: bool = True
     database_readonly_url: str = ""
     database_service_url: str = ""
     openai_api_key: str = ""
@@ -18,8 +17,8 @@ class Settings(BaseSettings):
 
     def validate_runtime(self):
         if self.app_env == "production":
-            if self.use_demo_data or len(self.rx_token_secret) < 32 or not self.database_readonly_url:
-                raise RuntimeError("Production requires live DB, mocks disabled, and a 32+ character Rx secret")
+            if len(self.rx_token_secret) < 32 or not self.database_readonly_url:
+                raise RuntimeError("Production requires live DB and a 32+ character Rx secret")
 
 
 @lru_cache

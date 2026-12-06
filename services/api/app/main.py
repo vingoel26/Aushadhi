@@ -55,7 +55,7 @@ async def lifespan(app):
                 log.warning('{"event":"reservation_expiry_failed"}')
             await asyncio.sleep(30)
     worker = None
-    if settings().enable_reservations and not settings().use_demo_data:
+    if settings().enable_reservations:
         worker = asyncio.create_task(expiry_worker())
     try:
         yield
@@ -110,7 +110,7 @@ async def observe(request: Request, call_next):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "mode": "demo" if settings().use_demo_data else "live"}
+    return {"status": "ok", "mode": "live"}
 
 
 @app.post("/v1/match", response_model=list[Match])

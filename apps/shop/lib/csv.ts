@@ -1,6 +1,19 @@
 // Owner: Vinayak (P4 / validated CSV dry-run and safe export)
 import Papa from "papaparse";
 import { z } from "zod";
+import { indiaDate } from "./billing";
+const price = z.preprocess(
+  (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+  z.coerce
+    .number()
+    .finite()
+    .nonnegative()
+    .max(9_999_999_999.99)
+    .refine(
+      (value) => Math.abs(value * 100 - Math.round(value * 100)) < 0.0001,
+      "Use at most two decimal places",
+    ),
+);
 export const stockRow = z
   .object({
     medicine_id: z.string().uuid(),
@@ -11,13 +24,14 @@ export const stockRow = z
       .refine(
         (value) =>
           Number.isFinite(Date.parse(value)) &&
-          value >= new Date().toISOString().slice(0, 10),
+          new Date(value).toISOString().slice(0, 10) === value &&
+          value >= indiaDate(),
         "Expiry must be a future ISO date",
       ),
     qty: z.coerce.number().int().positive().max(1_000_000),
-    purchase_price: z.coerce.number().nonnegative(),
-    selling_price: z.coerce.number().nonnegative(),
-    mrp: z.coerce.number().nonnegative(),
+    purchase_price: price,
+    selling_price: price,
+    mrp: price,
   })
   .refine((row) => row.selling_price <= row.mrp, "Selling price exceeds MRP");
 export type StockRow = z.infer<typeof stockRow>;
@@ -31,6 +45,21 @@ export function parseStockCSV(text: string) {
     (e) => `Row ${(e.row ?? 0) + 2}: ${e.message}`,
   );
   const valid: StockRow[] = [];
+  const required = [
+    "medicine_id",
+    "batch_no",
+    "expiry",
+    "qty",
+    "purchase_price",
+    "selling_price",
+    "mrp",
+  ];
+  const headers = parsed.meta.fields || [];
+  for (const field of required)
+    if (!headers.includes(field)) errors.push(`Missing column: ${field}`);
+  for (const field of headers)
+    if (!required.includes(field))
+      errors.push(`Unexpected or duplicate column: ${field}`);
   for (const [index, row] of parsed.data.entries()) {
     const result = stockRow.safeParse(row);
     if (result.success) valid.push(result.data);

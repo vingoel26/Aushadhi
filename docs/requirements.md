@@ -40,16 +40,16 @@ means a real-world release acceptance task, not missing starter code.
 | P3-10 reservations/Rx                                     | reservations API, token verifier, pickup migration                                             | Vaidik API; Vinayak stock                                    |
 | P3-11 guardrails/quota/manual fallback                    | `ai.py`, `matching.py`, API tests                                                              | Vaidik; no fake fallback predictions                         |
 | P3-12 observability                                       | API request middleware/request ID/status/latency logs                                          | Vaidik                                                       |
-| P4-1 auth/onboarding/profile                              | shop `app/shop/page.tsx`, `lib/client.ts`, `onboard_store` RPC                                 | Vinayak; coordinate entry supplies map pin                   |
+| P4-1 auth/onboarding/profile                              | shop `components/profile.tsx`, `components/pin-map.tsx`, `save_shop_profile` RPC               | Vinayak; editable profile, GPS/map pin, weekly IST hours     |
 | P4-2, P4-3 ledger/atomic FEFO                             | ledger migration and database tests                                                            | Vinayak                                                      |
-| P4-4 purchase/inventory/alerts                            | shop inventory section, add_stock/list_expiring RPCs                                           | Vinayak                                                      |
-| P4-5 sell/barcode/discount/payment/print                  | shop quick-sell section, barcode-aware search RPC, print CSS                                   | Vinayak; timing target requires shop testing                 |
-| P4-6 CSV dry-run/export                                   | shop `lib/csv.ts`, CSV section and tests                                                       | Vinayak                                                      |
-| P4-7 prices/deals                                         | shop prices/deals section, set_price/create_deal                                               | Vinayak                                                      |
-| P4-8 Rx details/licence/pharmacist                        | create_invoice, shop sale warning/receipt                                                      | Vinayak; pharmacist-approved billing is a gate               |
-| P4-9 hold/pickup/cancel/expiry                            | pickup migration, API worker, shop reservations panel                                          | Vinayak/Vaidik/Rohan                                         |
-| P4-10 daily/expiry reports                                | flagged shop reports and inventory expiry panel                                                | Vinayak                                                      |
-| P4-11 Hindi/help/pilot                                    | shop labels, README, PRD acceptance gates                                                      | Vinayak; real-shop feedback is a gate                        |
+| P4-4 purchase/inventory/alerts                            | shop `components/inventory.tsx`, `shop_inventory` / `add_stock` RPCs                           | Vinayak; named batches and sellable-stock alerts             |
+| P4-5 sell/barcode/discount/payment/print                  | shop `components/checkout.tsx`, `lib/billing.ts`, invoice history and print CSS                | Vinayak; awaited scan, retained cart, idempotent retry       |
+| P4-6 CSV dry-run/export                                   | shop `lib/csv.ts`, `components/csv-import.tsx` and tests                                       | Vinayak; catalog checks, preview and atomic import           |
+| P4-7 prices/deals                                         | shop `components/deals.tsx`, set_price/create_deal/update_shop_deal                            | Vinayak; medicine/category deals                             |
+| P4-8 Rx details/licence/pharmacist                        | create_invoice wrapper, checkout Rx fields, saved receipt snapshots                            | Vinayak; pharmacist-approved billing is a gate               |
+| P4-9 hold/pickup/cancel/expiry                            | pickup migration, API worker, `components/history.tsx`, lifecycle race tests                   | Vinayak/Vaidik/Rohan                                         |
+| P4-10 daily/expiry reports                                | `components/history.tsx`, owner-scoped date summary RPC                                        | Vinayak; flagged reports, IST ranges                         |
+| P4-11 Hindi/help/pilot                                    | bilingual shop controls/help, `docs/shop-implementation.md`                                    | Vinayak; real-shop feedback remains a gate                   |
 
 ## Entities and database ownership
 
